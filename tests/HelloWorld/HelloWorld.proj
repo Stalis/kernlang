@@ -1,0 +1,246 @@
+<Project DefaultTargets="Test">
+  <PropertyGroup>
+    <Compiler>$(MSBuildThisFileDirectory)../../src/Kern.Compiler/Kern.Compiler.csproj</Compiler>
+    <Scratch>$(MSBuildThisFileDirectory)obj/$([System.Guid]::NewGuid())</Scratch>
+  </PropertyGroup>
+  <ItemGroup>
+    <TestCase Include="hello">
+      <Expected>Hello, World!</Expected>
+    </TestCase>
+    <TestCase Include="changed">
+      <Expected>Different &quot;output&quot;;!;2147483648;25</Expected>
+    </TestCase>
+    <TestCase Include="variables">
+      <Expected>14;1;12;-2;-9223372036854775808;from local;!;5;55</Expected>
+    </TestCase>
+    <TestCase Include="interop">
+      <Expected>Hello, CLR!;42;42;-2147483648;True;2147483648</Expected>
+    </TestCase>
+    <TestCase Include="instances">
+      <Expected>LANG;True;2A;42;True;shadow</Expected>
+    </TestCase>
+    <TestCase Include="chains">
+      <Expected>KERN;2a;False;7;3;left-right</Expected>
+    </TestCase>
+    <TestCase Include="classes">
+      <Expected>before;ctor;Empty;Greeter;ctor;Empty;Empty;user Program</Expected>
+    </TestCase>
+    <TestCase Include="fields">
+      <Expected>22;63;22;KERN;changed;kern;0</Expected>
+    </TestCase>
+    <TestCase Include="protected">
+      <Expected>base;child;grandchild;43;41;88</Expected>
+    </TestCase>
+    <TestCase Include="constructors">
+      <Expected>base;kern:6!;7</Expected>
+    </TestCase>
+    <TestCase Include="methods">
+      <Expected>42;42;48;7;3</Expected>
+    </TestCase>
+    <RejectCase Include="invalid">
+      <Source>this is not valid Kern source @?!</Source>
+      <Expected>1:1: Expected 'fn', found 'this'.</Expected>
+    </RejectCase>
+    <RejectCase Include="unbound">
+      <Source>fn main() { missing() }</Source>
+      <Expected>1:13: Unknown function 'missing'.</Expected>
+    </RejectCase>
+    <RejectCase Include="unknown-variable">
+      <Source>fn main() { print(x) }</Source>
+      <Expected>1:19: Unknown variable 'x'.</Expected>
+    </RejectCase>
+    <RejectCase Include="duplicate-variable">
+      <Source>fn main() { var x = 1 var x = 2 }</Source>
+      <Expected>1:27: Duplicate variable 'x'.</Expected>
+    </RejectCase>
+    <RejectCase Include="wrong-type">
+      <Source>fn main() { var x = 1 x = &quot;text&quot; }</Source>
+      <Expected>1:23: Variable 'x' requires Int64, found String.</Expected>
+    </RejectCase>
+    <RejectCase Include="mixed-arithmetic">
+      <Source>fn main() { print(1 + 2.0) }</Source>
+      <Expected>1:21: Operator '+' requires two numbers of the same type.</Expected>
+    </RejectCase>
+    <RejectCase Include="unsupported-type">
+      <Source>fn main() { var x: System.Decimal = 1 }</Source>
+      <Expected>1:20: Unknown or unsupported type 'System.Decimal'.</Expected>
+    </RejectCase>
+    <RejectCase Include="unknown-clr-type">
+      <Source>fn main() { System.Missing.Method() }</Source>
+      <Expected>1:13: Unknown .NET type 'System.Missing'.</Expected>
+    </RejectCase>
+    <RejectCase Include="no-overload">
+      <Source>fn main() { System.Math.Abs(&quot;Kern&quot;) }</Source>
+      <Expected>1:13: No supported static .NET overload for 'System.Math.Abs' matches the argument types.</Expected>
+    </RejectCase>
+    <RejectCase Include="void-value">
+      <Source>fn main() { var x = System.Console.WriteLine(&quot;Kern&quot;) }</Source>
+      <Expected>1:21: Void call 'System.Console.WriteLine' cannot be used as a value.</Expected>
+    </RejectCase>
+    <RejectCase Include="int32-overflow">
+      <Source>fn main() { var x: Int32 = 2147483648 }</Source>
+      <Expected>1:28: Numeric literal '2147483648' is out of range for Int32.</Expected>
+    </RejectCase>
+    <RejectCase Include="instance-overload">
+      <Source>fn main() { var text = &quot;x&quot; text.Substring(1) }</Source>
+      <Expected>1:28: No supported instance .NET overload for 'System.String.Substring' matches the argument types.</Expected>
+    </RejectCase>
+    <RejectCase Include="static-on-instance">
+      <Source>fn main() { var text = &quot;x&quot; text.Concat(&quot;a&quot;, &quot;b&quot;) }</Source>
+      <Expected>1:28: No supported instance .NET overload for 'System.String.Concat' matches the argument types.</Expected>
+    </RejectCase>
+    <RejectCase Include="indirect-receiver">
+      <Source>fn main() { var text = &quot;x&quot; text.Value.Trim() }</Source>
+      <Expected>1:33: Type 'String' has no field 'Value'.</Expected>
+    </RejectCase>
+    <RejectCase Include="void-receiver">
+      <Source>fn main() { System.Console.WriteLine(&quot;Kern&quot;).Trim() }</Source>
+      <Expected>1:13: Void call 'System.Console.WriteLine' cannot be used as a value.</Expected>
+    </RejectCase>
+    <RejectCase Include="unknown-class">
+      <Source>fn main() { new Missing() }</Source>
+      <Expected>1:17: Unknown Kern class 'Missing'.</Expected>
+    </RejectCase>
+    <RejectCase Include="constructor-arity">
+      <Source>fn main() { new Item(1) } class Item {}</Source>
+      <Expected>1:17: Constructor for 'Item' takes no arguments.</Expected>
+    </RejectCase>
+    <RejectCase Include="missing-constructor-argument">
+      <Source>fn main() { new Item() } class Item { init(n: Int32) {} }</Source>
+      <Expected>1:17: Constructor for 'Item' expects 1 argument(s), got 0.</Expected>
+    </RejectCase>
+    <RejectCase Include="constructor-argument-type">
+      <Source>fn main() { new Item(&quot;bad&quot;) } class Item { init(n: Int32) {} }</Source>
+      <Expected>1:22: Argument 'n' requires Int32, found String.</Expected>
+    </RejectCase>
+    <RejectCase Include="duplicate-constructor-parameter">
+      <Source>fn main() {} class Item { init(x: Int32, x: String) {} }</Source>
+      <Expected>1:42: Duplicate parameter 'x'.</Expected>
+    </RejectCase>
+    <RejectCase Include="constructor-parameter-assignment">
+      <Source>fn main() {} class A { init(x: Int32) { x = 1 } }</Source>
+      <Expected>1:41: Cannot assign to parameter 'x'.</Expected>
+    </RejectCase>
+    <RejectCase Include="missing-base-arguments">
+      <Source>fn main() {} class A { init(x: Int32) {} } class B: A {}</Source>
+      <Expected>1:50: Constructor for 'A' expects 1 argument(s), got 0.</Expected>
+    </RejectCase>
+    <RejectCase Include="self-before-base">
+      <Source>fn main() {} class A { init(x: Int32) {} } class B: A { init(): base(self.x) {} }</Source>
+      <Expected>1:70: 'self' is not available in base constructor arguments.</Expected>
+    </RejectCase>
+    <RejectCase Include="base-without-parent">
+      <Source>fn main() {} class A { init(): base() {} }</Source>
+      <Expected>1:32: 'base' requires a base class.</Expected>
+    </RejectCase>
+    <RejectCase Include="duplicate-class">
+      <Source>fn main() {} class Item {} class Item {}</Source>
+      <Expected>1:34: Duplicate class 'Item'.</Expected>
+    </RejectCase>
+    <RejectCase Include="wrong-class">
+      <Source>fn main() { var x: A = new B() } class A {} class B {}</Source>
+      <Expected>1:17: Variable 'x' requires A, found B.</Expected>
+    </RejectCase>
+    <RejectCase Include="private-read">
+      <Source>fn main() { var a = new A() print(a.secret) } class A { secret: Int32 }</Source>
+      <Expected>1:37: Field 'A.secret' is private.</Expected>
+    </RejectCase>
+    <RejectCase Include="private-write">
+      <Source>fn main() { var a = new A() a.secret = 1 } class A { secret: Int32 }</Source>
+      <Expected>1:31: Field 'A.secret' is private.</Expected>
+    </RejectCase>
+    <RejectCase Include="field-type">
+      <Source>fn main() { var a = new A() a.value = &quot;bad&quot; } class A { public value: Int32 }</Source>
+      <Expected>1:31: Field 'value' requires Int32, found String.</Expected>
+    </RejectCase>
+    <RejectCase Include="duplicate-field">
+      <Source>fn main() {} class A { public x: Int32 x: Int32 }</Source>
+      <Expected>1:40: Duplicate field 'A.x'.</Expected>
+    </RejectCase>
+    <RejectCase Include="self-outside-class">
+      <Source>fn main() { print(self.x) }</Source>
+      <Expected>1:19: 'self' is only available in an instance member.</Expected>
+    </RejectCase>
+    <RejectCase Include="protected-read">
+      <Source>fn main() { var a = new A() print(a.count) } class A { protected count: Int32 }</Source>
+      <Expected>1:37: Field 'A.count' is protected.</Expected>
+    </RejectCase>
+    <RejectCase Include="protected-write">
+      <Source>fn main() { var a = new A() a.count = 1 } class A { protected count: Int32 }</Source>
+      <Expected>1:31: Field 'A.count' is protected.</Expected>
+    </RejectCase>
+    <RejectCase Include="protected-base-receiver">
+      <Source>fn main() {} class A { protected x: Int32 } class B: A { init() { var a: A = self print(a.x) } }</Source>
+      <Expected>1:91: Protected field 'A.x' requires a receiver of type 'B' or a subclass.</Expected>
+    </RejectCase>
+    <RejectCase Include="private-inherited">
+      <Source>fn main() {} class A { x: Int32 } class B: A { init() { self.x = 1 } }</Source>
+      <Expected>1:62: Field 'A.x' is private.</Expected>
+    </RejectCase>
+    <RejectCase Include="unknown-base">
+      <Source>fn main() {} class A: Missing {}</Source>
+      <Expected>1:23: Unknown base class 'Missing'.</Expected>
+    </RejectCase>
+    <RejectCase Include="inheritance-cycle">
+      <Source>fn main() {} class A: B {} class B: A {}</Source>
+      <Expected>1:20: Inheritance cycle involving 'A'.</Expected>
+    </RejectCase>
+    <RejectCase Include="private-method">
+      <Source>fn main() { var a = new A() a.hidden() } class A { fn hidden() {} }</Source>
+      <Expected>1:31: Method 'A.hidden' is private.</Expected>
+    </RejectCase>
+    <RejectCase Include="protected-method">
+      <Source>fn main() { var a = new A() a.hidden() } class A { protected fn hidden() {} }</Source>
+      <Expected>1:31: Method 'A.hidden' is protected.</Expected>
+    </RejectCase>
+    <RejectCase Include="duplicate-method">
+      <Source>fn main() {} class A { fn m() {} fn m() {} }</Source>
+      <Expected>1:37: Duplicate method 'A.m'.</Expected>
+    </RejectCase>
+    <RejectCase Include="method-arity">
+      <Source>fn main() { new A().set() } class A { public fn set(n: Int32) {} }</Source>
+      <Expected>1:21: Method 'A.set' expects 1 argument(s), got 0.</Expected>
+    </RejectCase>
+    <RejectCase Include="method-argument-type">
+      <Source>fn main() { new A().set(&quot;bad&quot;) } class A { public fn set(n: Int32) {} }</Source>
+      <Expected>1:25: Argument 'n' requires Int32, found String.</Expected>
+    </RejectCase>
+    <RejectCase Include="missing-return">
+      <Source>fn main() {} class A { public fn value(): Int32 {} }</Source>
+      <Expected>1:34: Method 'value' must return a value.</Expected>
+    </RejectCase>
+    <RejectCase Include="wrong-return-type">
+      <Source>fn main() {} class A { public fn value(): Int32 { return &quot;bad&quot; } }</Source>
+      <Expected>1:58: Return value requires Int32, found String.</Expected>
+    </RejectCase>
+    <RejectCase Include="void-member-return">
+      <Source>fn main() {} class A { public fn set() { return 1 } }</Source>
+      <Expected>1:42: Cannot return a value from a void member.</Expected>
+    </RejectCase>
+  </ItemGroup>
+  <Target Name="Test">
+    <Exec Command="dotnet build &quot;$(Compiler)&quot; --output &quot;$(Scratch)/compiler&quot;" />
+    <MakeDir Directories="$(Scratch)" />
+    <CallTarget Targets="RunCase;RejectSource" />
+    <RemoveDir Directories="$(Scratch)" />
+  </Target>
+  <Target Name="RunCase" Inputs="%(TestCase.Identity)" Outputs="$(Scratch)/%(TestCase.Identity).dll">
+    <Exec Command="dotnet &quot;$(Scratch)/compiler/Kern.Compiler.dll&quot; &quot;$(MSBuildThisFileDirectory)%(TestCase.Identity).kern&quot; &quot;$(Scratch)&quot;" />
+    <Exec Command="dotnet &quot;$(Scratch)/%(TestCase.Identity).dll&quot;" ConsoleToMSBuild="true">
+      <Output TaskParameter="ConsoleOutput" PropertyName="Actual" />
+    </Exec>
+    <Error Condition="'$(Actual)' != '%(TestCase.Expected)'" Text="%(TestCase.Identity): expected '%(TestCase.Expected)'; got '$(Actual)'." />
+  </Target>
+  <Target Name="RejectSource" Inputs="%(RejectCase.Identity)" Outputs="$(Scratch)/%(RejectCase.Identity).dll">
+    <WriteLinesToFile File="$(Scratch)/%(RejectCase.Identity).kern" Lines="%(RejectCase.Source)" />
+    <Exec Command="dotnet &quot;$(Scratch)/compiler/Kern.Compiler.dll&quot; &quot;$(Scratch)/%(RejectCase.Identity).kern&quot; &quot;$(Scratch)&quot;"
+          ConsoleToMSBuild="true" IgnoreExitCode="true" IgnoreStandardErrorWarningFormat="true">
+      <Output TaskParameter="ExitCode" PropertyName="ExitCode" />
+      <Output TaskParameter="ConsoleOutput" PropertyName="ActualError" />
+    </Exec>
+    <Error Condition="'$(ExitCode)' != '1' Or '$(ActualError)' != '%(RejectCase.Expected)'"
+           Text="%(RejectCase.Identity): expected exit code 1 and '%(RejectCase.Expected)'; got $(ExitCode): $(ActualError)." />
+    <Error Condition="Exists('$(Scratch)/%(RejectCase.Identity).dll') Or Exists('$(Scratch)/%(RejectCase.Identity).runtimeconfig.json')"
+           Text="%(RejectCase.Identity): compiler wrote output for invalid source." />
+  </Target>
+</Project>

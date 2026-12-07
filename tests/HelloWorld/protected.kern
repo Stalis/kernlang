@@ -1,0 +1,38 @@
+class Child: Parent {
+    public observed: Int32
+    init() {
+        var other = self
+        other.count = other.count + 1
+        self.observed = self.count
+        print("child")
+    }
+}
+
+class Grandchild: Child {
+    init() {
+        self.count = self.count + 1
+        self.observed = self.count
+        print("grandchild")
+    }
+}
+
+class Parent {
+    protected count: Int32
+    seed: Int32
+    public exposed: Int32
+    init() {
+        self.seed = 40
+        self.count = self.seed + 1
+        self.exposed = self.count
+        print("base")
+    }
+}
+
+fn main() {
+    var child = new Grandchild()
+    print(child.observed)
+    var parent: Parent = child
+    print(parent.exposed)
+    parent.exposed = 88
+    print(child.exposed)
+}

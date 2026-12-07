@@ -1,0 +1,11 @@
+fn main() {
+    var text = " kern "
+    text.Trim().ToLowerInvariant()
+    print(text.Trim().ToUpperInvariant())
+    print(System.Int32.Parse("42").ToString("X").ToLowerInvariant())
+    print(System.Int32.Parse("42").Equals(System.Int32.Parse("7").GetHashCode()))
+    var result: Int32 = 1 + 2 * System.Int32.Parse("3").GetHashCode()
+    print(result)
+    print((1 + 2).ToString())
+    print(System.String.Concat(" left ".Trim(), "-", " right ".Trim()))
+}

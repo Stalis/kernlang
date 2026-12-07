@@ -1,0 +1,160 @@
+using Kern.Compiler;
+
+using var hello = File.OpenText(Path.Combine(AppContext.BaseDirectory, "hello.kern"));
+var function = Parse(hello.ReadToEnd()).Functions.Single();
+Equal("main", function.Name.Text);
+var call = (CallSyntax)((CallStatementSyntax)function.Body.Single()).Call;
+Equal("print", call.Callee.First.Text);
+Equal(new SourcePosition(2, 5), call.Callee.First.Position);
+Equal(TokenKind.LiteralString, call.Arguments.Single().Token.Kind);
+Equal("\"Hello, World!\"", call.Arguments.Single().Token.Text);
+
+var functions = Parse("/* entry */ fn main() { print(name, 1, 'x'); ping() }\nfn empty() {} // end").Functions;
+Equal(2, functions.Count);
+Equal(2, functions[0].Body.Count);
+var print = ((CallStatementSyntax)functions[0].Body[0]).Call;
+Equal(3, print.Arguments.Count);
+Equal("name", print.Arguments[0].Token.Text);
+Equal("'x'", print.Arguments[2].Token.Text);
+Equal(0, ((CallStatementSyntax)functions[0].Body[1]).Call.Arguments.Count);
+Equal(0, functions[1].Body.Count);
+Equal(0, Parse("// empty").Functions.Count);
+
+var body = Parse("fn main() { var n: i64 = 2 + 3 * 4; n = -(n - 1) }").Functions.Single().Body;
+var declaration = (VariableSyntax)body[0];
+Equal("i64", declaration.Type?.First.Text);
+var sum = (BinarySyntax)declaration.Initializer;
+Equal("+", sum.Token.Text);
+Equal("2", sum.Left.Token.Text);
+Equal("*", ((BinarySyntax)sum.Right).Token.Text);
+var assignment = (AssignmentSyntax)body[1];
+Equal("n", ((NameSyntax)assignment.Target).Name.First.Text);
+Equal("-", ((UnarySyntax)assignment.Value).Operand.Token.Text);
+
+var qualified = Parse("""
+    fn main() {
+        var label: System.String = "Kern"
+        System /* qualifier */ . Console.WriteLine(label, System.Math.Abs(-1))
+        target.Reset()
+        print(target.Value)
+    }
+    """).Functions.Single().Body;
+var type = ((VariableSyntax)qualified[0]).Type!;
+Equal("System", type.First.Text);
+Equal("String", type.Suffix.Single().Text);
+var write = (CallSyntax)((CallStatementSyntax)qualified[1]).Call;
+Equal("System", write.Callee.First.Text);
+Equal("Console.WriteLine", string.Join(".", write.Callee.Suffix.Select(part => part.Text)));
+Equal(new SourcePosition(3, 5), write.Token.Position);
+Equal("label", ((NameSyntax)write.Arguments[0]).Name.First.Text);
+var nested = (CallSyntax)write.Arguments[1];
+Equal("System.Math.Abs", nested.Callee.ToString());
+Equal("-", nested.Arguments.Single().Token.Text);
+Equal("target.Reset", ((CallSyntax)((CallStatementSyntax)qualified[2]).Call).Callee.ToString());
+Equal("target.Value", ((NameSyntax)((CallStatementSyntax)qualified[3]).Call.Arguments.Single()).Name.ToString());
+
+var chained = Parse("fn main() { text.Trim().ToUpperInvariant().Contains(\"KERN\") print(1 + Number.Parse(\"2\").Hash()) }")
+    .Functions.Single().Body;
+var contains = (MemberCallSyntax)((CallStatementSyntax)chained[0]).Call;
+Equal("Contains", contains.Method.Text);
+Equal("\"KERN\"", contains.Arguments.Single().Token.Text);
+var upper = (MemberCallSyntax)contains.Receiver;
+Equal("ToUpperInvariant", upper.Method.Text);
+Equal("text.Trim", ((CallSyntax)upper.Receiver).Callee.ToString());
+var chainedPrint = ((CallStatementSyntax)chained[1]).Call;
+var addition = (BinarySyntax)chainedPrint.Arguments.Single();
+var hash = (MemberCallSyntax)addition.Right;
+Equal("Hash", hash.Method.Text);
+Equal("Number.Parse", ((CallSyntax)hash.Receiver).Callee.ToString());
+
+var classes = Parse("fn main() { var item: Item = new Item() new Empty() } class Item { init() { print(\"built\") } } class Empty {}");
+var ctor = ((CallStatementSyntax)classes.Classes[0].Constructor!.Body.Single()).Call;
+Equal("\"built\"", ctor.Arguments.Single().Token.Text);
+Equal<ConstructorSyntax?>(null, classes.Classes[1].Constructor);
+var creation = (NewSyntax)((VariableSyntax)classes.Functions.Single().Body[0]).Initializer;
+Equal("Item", creation.ClassName.First.Text);
+Equal(0, creation.Arguments.Count);
+
+var fieldClass = Parse("""
+    class Item {
+        public name: System.String
+        count: Int32
+        protected shared: Int32
+        init() { self.count = 1 }
+    }
+    class Child: Item {}
+    fn main() { print(new Item().name) }
+    """);
+var item = fieldClass.Classes[0];
+Equal("System.String", item.Fields[0].Type.ToString());
+Equal(MemberVisibility.Public, item.Fields[0].Visibility);
+Equal(MemberVisibility.Private, item.Fields[1].Visibility);
+Equal(MemberVisibility.Protected, item.Fields[2].Visibility);
+Equal("Item", fieldClass.Classes[1].BaseName?.Text);
+var target = (NameSyntax)((AssignmentSyntax)item.Constructor!.Body.Single()).Target;
+Equal("self.count", target.Name.ToString());
+var fieldPrint = ((CallStatementSyntax)fieldClass.Functions.Single().Body.Single()).Call;
+var fieldAccess = (FieldAccessSyntax)fieldPrint.Arguments.Single();
+Equal("name", fieldAccess.Field.Text);
+Equal("Item", ((NewSyntax)fieldAccess.Receiver).ClassName.ToString());
+
+var parameterized = Parse("class Child: Parent { init(name: String, count: Int32): base(count + 1) {} }");
+var initializer = parameterized.Classes.Single().Constructor!;
+Equal("name", initializer.Parameters[0].Name.Text);
+Equal("Int32", initializer.Parameters[1].Type.ToString());
+Equal("+", ((BinarySyntax)initializer.BaseInitializer!.Arguments.Single()).Token.Text);
+
+var methodClass = Parse("class Item { protected fn copy(other: Item): Item { return other } fn reset() { return } }")
+    .Classes.Single();
+var copy = methodClass.Methods[0];
+Equal("copy", copy.Name.Text);
+Equal(MemberVisibility.Protected, copy.Visibility);
+Equal("Item", copy.Parameters.Single().Type.ToString());
+Equal("Item", copy.ReturnType!.ToString());
+Equal("other", ((ReturnSyntax)copy.Body.Single()).Value?.Token.Text);
+Equal<ExpressionSyntax?>(null, ((ReturnSyntax)methodClass.Methods[1].Body.Single()).Value);
+
+ExpectError("fn main() {\n print(1, )\n}", 2, 11, "Expected an expression, found ')'.");
+ExpectError("fn main() { var n = }", 1, 21, "Expected an expression, found '}'.");
+ExpectError("fn main() {\n print(1)", 2, 10, "Expected '}', found end of input.");
+ExpectError("fn main() {} @", 1, 14, "Expected 'fn', found '@'.");
+ExpectError("fn main() { a..b() }", 1, 15, "Expected Identifier, found '.'.");
+ExpectError("fn main() { a.() }", 1, 15, "Expected Identifier, found '('.");
+ExpectError("fn main() { var n: System. = 1 }", 1, 28, "Expected Identifier, found '='.");
+ExpectError("fn main() { foo(). }", 1, 20, "Expected Identifier, found '}'.");
+ExpectError("fn main() { foo().bar }", 1, 23, "Expected '=', found '}'.");
+ExpectError("class Item { init(x) {} } fn main() {}", 1, 20, "Expected ':', found ')'.");
+ExpectError("class A { pub x: Int32 }", 1, 15, "Expected ':', found 'x'.");
+ExpectError("class A { private x: Int32 }", 1, 19, "Expected ':', found 'x'.");
+ExpectError("class A { public : Int32 }", 1, 18, "Expected Identifier, found ':'.");
+ExpectError("class A { protected : Int32 }", 1, 21, "Expected Identifier, found ':'.");
+ExpectError("class A: {}", 1, 10, "Expected Identifier, found '{'.");
+Console.WriteLine("Parser checks passed.");
+
+static CompilationUnitSyntax Parse(string source)
+{
+    using var reader = new StringReader(source);
+    return new KernParser(new KernLexer(reader)).Parse();
+}
+
+static void ExpectError(string source, int line, int column, string message)
+{
+    try
+    {
+        Parse(source);
+    }
+    catch (ParseException error)
+    {
+        Equal(new SourcePosition(line, column), error.Position);
+        Equal($"{line}:{column}: {message}", error.Message);
+        return;
+    }
+
+    throw new InvalidOperationException($"Expected a parse error for {source}.");
+}
+
+static void Equal<T>(T expected, T actual)
+{
+    if (!EqualityComparer<T>.Default.Equals(expected, actual))
+        throw new InvalidOperationException($"Expected {expected}, got {actual}.");
+}

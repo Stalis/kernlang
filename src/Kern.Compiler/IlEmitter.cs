@@ -1,0 +1,183 @@
+using System.Reflection;
+using System.Reflection.Metadata;
+using System.Reflection.Metadata.Ecma335;
+using System.Reflection.PortableExecutable;
+
+namespace Kern.Compiler;
+
+public abstract class IlEmitter
+{
+    private readonly MetadataBuilder metadata = new();
+    private readonly Dictionary<Assembly, AssemblyReferenceHandle> assemblyReferences = new();
+    private readonly Dictionary<Type, TypeReferenceHandle> typeReferences = new();
+    private readonly BlobBuilder bodies = new();
+    private readonly MethodBodyStreamEncoder bodyEncoder;
+    private readonly BlobHandle voidSignature;
+    private BlobHandle constructorSignature;
+    private MemberReferenceHandle objectConstructor;
+
+    protected IlEmitter(string assemblyName)
+    {
+        bodyEncoder = new MethodBodyStreamEncoder(bodies);
+        metadata.AddModule(0, metadata.GetOrAddString(assemblyName + ".dll"), metadata.GetOrAddGuid(Guid.NewGuid()), default, default);
+        metadata.AddAssembly(metadata.GetOrAddString(assemblyName), new Version(1, 0, 0, 0), default, default, 0, AssemblyHashAlgorithm.None);
+
+        var firstField = MetadataTokens.FieldDefinitionHandle(1);
+        var firstMethod = MetadataTokens.MethodDefinitionHandle(1);
+        metadata.AddTypeDefinition(0, default, metadata.GetOrAddString("<Module>"), default, firstField, firstMethod);
+        metadata.AddTypeDefinition(TypeAttributes.Abstract | TypeAttributes.Sealed, default, metadata.GetOrAddString("<KernProgram>"),
+            ReferenceType(typeof(object)), firstField, firstMethod);
+        voidSignature = MethodSignature(null, []);
+    }
+
+    protected TypeDefinitionHandle GetNextTypeDefinition(int offset) =>
+        MetadataTokens.TypeDefinitionHandle(metadata.GetRowCount(TableIndex.TypeDef) + offset + 1);
+
+    protected void DefineClass(string name, MethodDefinitionHandle firstMethod, FieldDefinitionHandle firstField,
+        TypeDefinitionHandle baseType) =>
+        metadata.AddTypeDefinition(TypeAttributes.Public, default, metadata.GetOrAddString(name),
+            baseType.IsNil ? ReferenceType(typeof(object)) : (EntityHandle)baseType, firstField, firstMethod);
+
+    protected FieldDefinitionHandle DefineField(string name, SlotType type, FieldAttributes access)
+    {
+        var signature = new BlobBuilder();
+        EncodeSlot(new BlobEncoder(signature).FieldSignature(), type);
+        return metadata.AddFieldDefinition(access, metadata.GetOrAddString(name), metadata.GetOrAddBlob(signature));
+    }
+
+    protected void CallBaseConstructor(InstructionEncoder il, MethodDefinitionHandle baseConstructor)
+    {
+        if (!baseConstructor.IsNil)
+        {
+            il.Call(baseConstructor);
+            return;
+        }
+
+        if (objectConstructor.IsNil)
+            objectConstructor = metadata.AddMemberReference(ReferenceType(typeof(object)), metadata.GetOrAddString(".ctor"),
+                ParameterlessConstructorSignature());
+
+        il.Call(objectConstructor);
+    }
+
+    private TypeReferenceHandle ReferenceType(Type type)
+    {
+        if (typeReferences.TryGetValue(type, out var typeReference))
+            return typeReference;
+
+        if (!assemblyReferences.TryGetValue(type.Assembly, out var assemblyReference))
+        {
+            var assembly = type.Assembly.GetName();
+            assemblyReference = metadata.AddAssemblyReference(metadata.GetOrAddString(assembly.Name!), assembly.Version!, default,
+                metadata.GetOrAddBlob(assembly.GetPublicKeyToken()!), 0, default);
+            assemblyReferences.Add(type.Assembly, assemblyReference);
+        }
+
+        typeReference = metadata.AddTypeReference(assemblyReference, metadata.GetOrAddString(type.Namespace!), metadata.GetOrAddString(type.Name));
+        typeReferences.Add(type, typeReference);
+        return typeReference;
+    }
+
+    protected MemberReferenceHandle ReferenceMethod(MethodInfo method, PrimitiveTypeCode? result, ReadOnlySpan<PrimitiveTypeCode> parameters) =>
+        metadata.AddMemberReference(ReferenceType(method.DeclaringType!), metadata.GetOrAddString(method.Name),
+            MethodSignature(result, parameters, instance: !method.IsStatic));
+
+    protected void CallVirtual(InstructionEncoder il, EntityHandle method, Type? constrainedType = null)
+    {
+        if (constrainedType is not null)
+        {
+            il.OpCode(ILOpCode.Constrained);
+            il.Token(ReferenceType(constrainedType));
+        }
+
+        il.OpCode(ILOpCode.Callvirt);
+        il.Token(method);
+    }
+
+    protected void LoadString(InstructionEncoder il, string value) => il.LoadString(metadata.GetOrAddUserString(value));
+
+    protected readonly record struct SlotType(PrimitiveTypeCode Primitive, TypeDefinitionHandle Definition);
+    protected readonly record struct ParameterSlot(string Name, SlotType Type);
+
+    protected void DefineMethod(string name, InstructionEncoder il, int maxStack, IReadOnlyList<SlotType> locals,
+        MethodAttributes attributes, IReadOnlyList<ParameterSlot> parameters, SlotType? result)
+    {
+        StandaloneSignatureHandle localSignature = default;
+        if (locals.Count != 0)
+        {
+            var signature = new BlobBuilder();
+            var encoder = new BlobEncoder(signature).LocalVariableSignature(locals.Count);
+            foreach (var type in locals)
+                EncodeSlot(encoder.AddVariable().Type(), type);
+
+            localSignature = metadata.AddStandaloneSignature(metadata.GetOrAddBlob(signature));
+        }
+
+        var bodyOffset = bodyEncoder.AddMethodBody(il, maxStack: maxStack, localVariablesSignature: localSignature);
+        var firstParameter = MetadataTokens.ParameterHandle(metadata.GetRowCount(TableIndex.Param) + 1);
+        for (var i = 0; i < parameters.Count; i++)
+            metadata.AddParameter(ParameterAttributes.None, metadata.GetOrAddString(parameters[i].Name), i + 1);
+
+        var instance = (attributes & MethodAttributes.Static) == 0;
+        metadata.AddMethodDefinition(attributes, MethodImplAttributes.IL, metadata.GetOrAddString(name),
+            DefinedMethodSignature(parameters, result, instance), bodyOffset, firstParameter);
+    }
+
+    private static void EncodeSlot(SignatureTypeEncoder encoder, SlotType type)
+    {
+        if (type.Definition.IsNil)
+            encoder.PrimitiveType(type.Primitive);
+        else
+            encoder.Type(type.Definition, isValueType: false);
+    }
+
+    protected BlobBuilder BuildExecutable(MethodDefinitionHandle entryPoint)
+    {
+        var image = new BlobBuilder();
+        new ManagedPEBuilder(PEHeaderBuilder.CreateExecutableHeader(), new MetadataRootBuilder(metadata), bodies,
+            entryPoint: entryPoint).Serialize(image);
+        return image;
+    }
+
+    private BlobHandle ParameterlessConstructorSignature()
+    {
+        if (constructorSignature.IsNil)
+            constructorSignature = MethodSignature(null, [], instance: true);
+
+        return constructorSignature;
+    }
+
+    private BlobHandle DefinedMethodSignature(IReadOnlyList<ParameterSlot> parameters, SlotType? result, bool instance)
+    {
+        if (parameters.Count == 0 && result is null)
+            return instance ? ParameterlessConstructorSignature() : voidSignature;
+
+        var signature = new BlobBuilder();
+        new BlobEncoder(signature).MethodSignature(isInstanceMethod: instance)
+            .Parameters(parameters.Count, out var returnType, out var encoder);
+        if (result is { } type)
+            EncodeSlot(returnType.Type(), type);
+        else
+            returnType.Void();
+        foreach (var parameter in parameters)
+            EncodeSlot(encoder.AddParameter().Type(), parameter.Type);
+
+        return metadata.GetOrAddBlob(signature);
+    }
+
+    private BlobHandle MethodSignature(PrimitiveTypeCode? result, ReadOnlySpan<PrimitiveTypeCode> parameterTypes, bool instance = false)
+    {
+        var signature = new BlobBuilder();
+        new BlobEncoder(signature).MethodSignature(isInstanceMethod: instance)
+            .Parameters(parameterTypes.Length, out var returnType, out var parameters);
+        if (result is { } type)
+            returnType.Type().PrimitiveType(type);
+        else
+            returnType.Void();
+
+        foreach (var parameter in parameterTypes)
+            parameters.AddParameter().Type().PrimitiveType(parameter);
+
+        return metadata.GetOrAddBlob(signature);
+    }
+}

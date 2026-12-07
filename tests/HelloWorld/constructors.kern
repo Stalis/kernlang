@@ -1,0 +1,29 @@
+class Caption: Base {
+    public rendering: String
+    init(prefix: String, count: Int32, tag: Badge): base(prefix.Trim(), count + 1) {
+        self.rendering = String.Concat(self.name, ":", count.ToString("X"), tag.text)
+    }
+}
+
+class Base {
+    protected name: String
+    public count: Int32
+    init(name: String, count: Int32) {
+        self.name = name
+        self.count = count
+        print("base")
+    }
+}
+
+class Badge {
+    public text: String
+    init(text: String) {
+        self.text = text
+    }
+}
+
+fn main() {
+    var caption = new Caption(" kern ", 2 * 3, new Badge("!"))
+    print(caption.rendering)
+    print(caption.count)
+}

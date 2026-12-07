@@ -1,0 +1,56 @@
+class Child: Counter {
+    init(start: Int32): base(start) {}
+
+    public fn adjust(amount: Int32): Int32 {
+        self.bump(amount)
+        return self.get()
+    }
+
+    public fn asBase(): Counter {
+        return self
+    }
+}
+
+class Counter {
+    current: Int32
+
+    init(start: Int32) {
+        self.current = start
+    }
+
+    protected fn bump(amount: Int32) {
+        self.current = self.current + amount
+        return
+    }
+
+    public fn get(): Int32 {
+        return self.read()
+    }
+
+    fn read(): Int32 {
+        return self.current
+    }
+
+    public fn clone(): Counter {
+        return new Counter(self.current)
+    }
+
+    public fn addFrom(other: Counter, extra: Int32): Int32 {
+        return self.get() + other.get() + extra
+    }
+
+    public fn reset(value: Int32) {
+        self.current = value
+    }
+}
+
+fn main() {
+    var child = new Child(40)
+    print(child.adjust(2))
+    print(child.clone().get())
+    print(child.addFrom(new Counter(5), 1))
+    child.get()
+    child.reset(7)
+    print(child.asBase().get())
+    print(new Child(1).adjust(2).ToString("X"))
+}

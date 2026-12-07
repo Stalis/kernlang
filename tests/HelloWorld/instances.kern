@@ -1,0 +1,18 @@
+fn main() {
+    var text = "kernlang"
+    var start: Int32 = 4
+    var length: Int32 = 4
+    var upper = text.ToUpperInvariant()
+    System.Console.WriteLine(upper.Substring(start, length))
+    print(text.Contains("lang"))
+    text.Trim()
+
+    var number: Int32 = 42
+    print(number.ToString("X"))
+    print(number.ToString())
+    var flag = text.StartsWith("kern")
+    print(flag.ToString())
+
+    var Console = " shadow "
+    System.Console.WriteLine(Console.Trim())
+}

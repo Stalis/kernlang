@@ -1,0 +1,10 @@
+fn main() {
+    report()
+}
+
+fn report() {
+    print("Different \"output\"")
+    print('!')
+    print(2147483648)
+    print(2.5e1)
+}

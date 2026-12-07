@@ -1,0 +1,21 @@
+fn main() {
+    var n: i64 = 2 + 3 * 4
+    print(n)
+    n = (n - 2) / 3 % 3
+    print(n)
+    print(20 - 5 - 3)
+    print(-n * +2)
+    print(-9223372036854775808)
+    var message: string = "from local"
+    print(message)
+    var ch = '!'
+    print(ch)
+    report()
+    print(1 + (2 + (3 + (4 + (5 + (6 + (7 + (8 + (9 + 10)))))))))
+}
+
+fn report() {
+    var n: f64 = 2.5
+    n = n * 2.0
+    print(n)
+}

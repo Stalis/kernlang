@@ -1,0 +1,39 @@
+fn main() {
+    var left = new Account()
+    var right = new Account()
+    print(left.balance)
+    left.balance = 99
+    print(left.balance.ToString("X"))
+    print(right.balance)
+    print(left.card.label.Trim().ToUpperInvariant())
+    left.card.label = "changed"
+    print(left.card.label)
+    print(new Badge().label.Trim())
+    print(new Totals().count)
+}
+
+class Account {
+    public balance: Int32
+    seed: Int32
+    public card: Badge
+    init() {
+        self.seed = 20
+        var alias = self
+        self.balance = alias.seed + 2
+        self.card = new Badge()
+    }
+}
+
+class Empty {}
+
+class Badge {
+    public label: String
+    init() {
+        self.label = " kern "
+    }
+}
+
+class Totals {
+    public count: Int32
+    other: Boolean
+}

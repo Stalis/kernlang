@@ -1,0 +1,13 @@
+fn main() {
+    var message: System.String = String.Concat("Hello, ", "CLR!")
+    System.Console.WriteLine(message)
+    var count: Int32 = 6 * 7
+    var parsed: System.Int32 = System.Int32.Parse("7")
+    Console.WriteLine(System.Math.Max(count, parsed))
+    System.Console.WriteLine(System.Math.Abs(-count))
+    count = -2147483648
+    System.Console.WriteLine(count)
+    System.Console.WriteLine(System.String.IsNullOrEmpty(""))
+    System.Math.Abs(-1)
+    System.Console.WriteLine(2147483648)
+}

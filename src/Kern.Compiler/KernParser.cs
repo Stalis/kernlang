@@ -1,0 +1,318 @@
+namespace Kern.Compiler;
+
+public sealed class KernParser(ITokenStream tokens) : Parser(tokens)
+{
+    // shortcut: top-level functions are parameterless and return no value.
+    public CompilationUnitSyntax Parse()
+    {
+        var functions = new List<FunctionSyntax>();
+        var classes = new List<ClassSyntax>();
+        while (!IsEnd)
+        {
+            if (TryRead(TokenKind.Keyword, "class"))
+                classes.Add(ParseClass());
+            else
+                functions.Add(ParseFunction());
+        }
+
+        return new CompilationUnitSyntax(functions, classes);
+    }
+
+    private FunctionSyntax ParseFunction()
+    {
+        Expect(TokenKind.Keyword, "fn");
+        var name = Expect(TokenKind.Identifier);
+        Expect(TokenKind.LeftParenthesis, "(");
+        Expect(TokenKind.RightParenthesis, ")");
+        return new FunctionSyntax(name, ParseBody());
+    }
+
+    private ClassSyntax ParseClass()
+    {
+        var name = Expect(TokenKind.Identifier);
+        Token? baseName = TryRead(TokenKind.Colon) ? Expect(TokenKind.Identifier) : null;
+        Expect(TokenKind.LeftBrace, "{");
+        var fields = new List<FieldSyntax>();
+        var methods = new List<MethodSyntax>();
+        ConstructorSyntax? constructor = null;
+        while (!TryRead(TokenKind.RightBrace))
+        {
+            var visibility = TryRead(TokenKind.Keyword, "public") ? MemberVisibility.Public
+                : TryRead(TokenKind.Keyword, "protected") ? MemberVisibility.Protected : MemberVisibility.Private;
+            if (TryRead(TokenKind.Keyword, "fn"))
+            {
+                var method = Expect(TokenKind.Identifier);
+                var parameters = ParseParameters();
+                var result = TryRead(TokenKind.Colon) ? ParseName(Expect(TokenKind.Identifier)) : null;
+                methods.Add(new MethodSyntax(method, parameters, result, visibility, ParseBody()));
+            }
+            else if (visibility != MemberVisibility.Private || Peek() is { Kind: TokenKind.Identifier })
+            {
+                var field = Expect(TokenKind.Identifier);
+                Expect(TokenKind.Colon, ":");
+                fields.Add(new FieldSyntax(field, ParseName(Expect(TokenKind.Identifier)), visibility));
+                TryRead(TokenKind.Semicolon);
+            }
+            else if (constructor is null && TryRead(TokenKind.Keyword, "init"))
+            {
+                constructor = ParseConstructor();
+            }
+            else
+            {
+                throw Unexpected(constructor is null ? "a field, 'fn', 'init', or '}'" : "a field, 'fn', or '}'");
+            }
+        }
+
+        return new ClassSyntax(name, baseName, fields, constructor, methods);
+    }
+
+    private ConstructorSyntax ParseConstructor()
+    {
+        var parameters = ParseParameters();
+        BaseInitializerSyntax? baseInitializer = null;
+        if (TryRead(TokenKind.Colon))
+            baseInitializer = new BaseInitializerSyntax(Expect(TokenKind.Keyword, "base"), ParseArguments(0));
+
+        return new ConstructorSyntax(parameters, baseInitializer, ParseBody());
+    }
+
+    private IReadOnlyList<ParameterSyntax> ParseParameters()
+    {
+        Expect(TokenKind.LeftParenthesis, "(");
+        if (TryRead(TokenKind.RightParenthesis))
+            return [];
+
+        var parameters = new List<ParameterSyntax>();
+        do
+        {
+            var name = Expect(TokenKind.Identifier);
+            Expect(TokenKind.Colon, ":");
+            parameters.Add(new ParameterSyntax(name, ParseName(Expect(TokenKind.Identifier))));
+        }
+        while (TryRead(TokenKind.Comma));
+
+        Expect(TokenKind.RightParenthesis, ")");
+        return parameters;
+    }
+
+    private IReadOnlyList<StatementSyntax> ParseBody()
+    {
+        Expect(TokenKind.LeftBrace, "{");
+
+        var body = new List<StatementSyntax>();
+        while (!TryRead(TokenKind.RightBrace))
+        {
+            if (IsEnd)
+                throw Unexpected("'}'");
+
+            var statement = ParseStatement();
+            body.Add(statement);
+            TryRead(TokenKind.Semicolon);
+            if (statement is ReturnSyntax)
+            {
+                Expect(TokenKind.RightBrace, "}");
+                break;
+            }
+        }
+
+        return body;
+    }
+
+    private StatementSyntax ParseStatement()
+    {
+        if (Peek() is { Kind: TokenKind.Keyword, Text: "return" } keyword)
+        {
+            Read();
+            var value = IsEnd || Peek() is { Kind: TokenKind.Semicolon or TokenKind.RightBrace } ? null : ParseExpression();
+            return new ReturnSyntax(keyword, value);
+        }
+
+        if (TryRead(TokenKind.Keyword, "var"))
+        {
+            var name = Expect(TokenKind.Identifier);
+            var type = TryRead(TokenKind.Colon) ? ParseName(Expect(TokenKind.Identifier)) : null;
+            Expect(TokenKind.Operator, "=");
+            return new VariableSyntax(name, type, ParseExpression());
+        }
+
+        var target = TryRead(TokenKind.Keyword, "new")
+            ? ParseNew(0)
+            : ParseNamedExpression(TryReadSelf(out var self) ? self : Expect(TokenKind.Identifier), 0);
+        target = ParsePostfix(target, 0);
+        if (target is InvocationSyntax call)
+            return new CallStatementSyntax(call);
+
+        Expect(TokenKind.Operator, "=");
+        return new AssignmentSyntax(target, ParseExpression());
+    }
+
+    private bool TryReadSelf(out Token self)
+    {
+        if (Peek() is { Kind: TokenKind.Keyword, Text: "self" } token)
+        {
+            Read();
+            self = token;
+            return true;
+        }
+
+        self = default;
+        return false;
+    }
+
+    private ExpressionSyntax ParseNamedExpression(Token first, int depth)
+    {
+        var name = ParseName(first);
+        return Peek() is { Kind: TokenKind.LeftParenthesis } ? ParseCall(name, depth) : new NameSyntax(name);
+    }
+
+    private QualifiedName ParseName(Token first)
+    {
+        if (!TryRead(TokenKind.Dot))
+            return new QualifiedName(first, []);
+
+        var suffix = new List<Token>();
+        do
+        {
+            suffix.Add(Expect(TokenKind.Identifier));
+        }
+        while (TryRead(TokenKind.Dot));
+
+        return new QualifiedName(first, suffix);
+    }
+
+    private CallSyntax ParseCall(QualifiedName callee, int depth = 0) => new(callee, ParseArguments(depth));
+
+    private NewSyntax ParseNew(int depth) => new(ParseName(Expect(TokenKind.Identifier)), ParseArguments(depth));
+
+    private ExpressionSyntax ParsePostfix(ExpressionSyntax receiver, int depth)
+    {
+        while (TryRead(TokenKind.Dot))
+        {
+            var member = Expect(TokenKind.Identifier);
+            receiver = Peek() is { Kind: TokenKind.LeftParenthesis }
+                ? new MemberCallSyntax(receiver, member, ParseArguments(depth))
+                : new FieldAccessSyntax(receiver, member);
+        }
+
+        return receiver;
+    }
+
+    private IReadOnlyList<ExpressionSyntax> ParseArguments(int depth)
+    {
+        Expect(TokenKind.LeftParenthesis, "(");
+
+        if (TryRead(TokenKind.RightParenthesis))
+            return [];
+
+        var arguments = new List<ExpressionSyntax>();
+        do
+        {
+            arguments.Add(ParseExpression(depth: depth + 1));
+        }
+        while (TryRead(TokenKind.Comma));
+
+        Expect(TokenKind.RightParenthesis, ")");
+
+        return arguments;
+    }
+
+    private ExpressionSyntax ParseExpression(int minimumPrecedence = 1, int depth = 0)
+    {
+        if (depth >= ExpressionSyntax.MaxDepth)
+            throw Unexpected("an expression within the nesting limit");
+
+        ExpressionSyntax left;
+        if (Peek() is { Kind: TokenKind.Operator, Text: "+" or "-" } unary)
+        {
+            Read();
+            left = new UnarySyntax(unary, ParseExpression(3, depth + 1));
+        }
+        else if (TryRead(TokenKind.LeftParenthesis))
+        {
+            left = ParseExpression(1, depth + 1);
+            Expect(TokenKind.RightParenthesis, ")");
+        }
+        else if (TryRead(TokenKind.Keyword, "new"))
+        {
+            left = ParseNew(depth);
+        }
+        else if (Peek() is { } identifier && (identifier.Kind == TokenKind.Identifier ||
+            identifier is { Kind: TokenKind.Keyword, Text: "self" }))
+        {
+            Read();
+            left = ParseNamedExpression(identifier, depth);
+        }
+        else if (Peek() is { Kind: TokenKind.LiteralNumber or TokenKind.LiteralString or TokenKind.LiteralChar } atom)
+        {
+            Read();
+            left = new AtomSyntax(atom);
+        }
+        else
+        {
+            throw Unexpected("an expression");
+        }
+
+        left = ParsePostfix(left, depth);
+
+        while (Peek() is { Kind: TokenKind.Operator } op)
+        {
+            var precedence = op.Text switch
+            {
+                "+" or "-" => 1,
+                "*" or "/" or "%" => 2,
+                _ => 0,
+            };
+            if (precedence < minimumPrecedence)
+                break;
+
+            Read();
+            left = new BinarySyntax(left, op, ParseExpression(precedence + 1, depth + 1));
+        }
+
+        return left;
+    }
+}
+
+public sealed record CompilationUnitSyntax(IReadOnlyList<FunctionSyntax> Functions, IReadOnlyList<ClassSyntax> Classes);
+public sealed record FunctionSyntax(Token Name, IReadOnlyList<StatementSyntax> Body);
+public sealed record ClassSyntax(Token Name, Token? BaseName, IReadOnlyList<FieldSyntax> Fields, ConstructorSyntax? Constructor,
+    IReadOnlyList<MethodSyntax> Methods);
+public sealed record MethodSyntax(Token Name, IReadOnlyList<ParameterSyntax> Parameters, QualifiedName? ReturnType,
+    MemberVisibility Visibility, IReadOnlyList<StatementSyntax> Body);
+public sealed record ConstructorSyntax(IReadOnlyList<ParameterSyntax> Parameters, BaseInitializerSyntax? BaseInitializer,
+    IReadOnlyList<StatementSyntax> Body);
+public sealed record ParameterSyntax(Token Name, QualifiedName Type);
+public sealed record BaseInitializerSyntax(Token Keyword, IReadOnlyList<ExpressionSyntax> Arguments);
+public sealed record FieldSyntax(Token Name, QualifiedName Type, MemberVisibility Visibility);
+public enum MemberVisibility { Private, Protected, Public }
+
+public abstract record StatementSyntax;
+public sealed record CallStatementSyntax(InvocationSyntax Call) : StatementSyntax;
+public sealed record VariableSyntax(Token Name, QualifiedName? Type, ExpressionSyntax Initializer) : StatementSyntax;
+public sealed record AssignmentSyntax(ExpressionSyntax Target, ExpressionSyntax Value) : StatementSyntax;
+public sealed record ReturnSyntax(Token Keyword, ExpressionSyntax? Value) : StatementSyntax;
+
+public abstract record ExpressionSyntax(Token Token)
+{
+    internal const int MaxDepth = 256;
+}
+
+public sealed record AtomSyntax(Token Token) : ExpressionSyntax(Token);
+public sealed record NameSyntax(QualifiedName Name) : ExpressionSyntax(Name.First);
+public sealed record FieldAccessSyntax(ExpressionSyntax Receiver, Token Field) : ExpressionSyntax(Field);
+public abstract record InvocationSyntax(Token Token, IReadOnlyList<ExpressionSyntax> Arguments) : ExpressionSyntax(Token);
+public sealed record CallSyntax(QualifiedName Callee, IReadOnlyList<ExpressionSyntax> Arguments) : InvocationSyntax(Callee.First, Arguments);
+public sealed record NewSyntax(QualifiedName ClassName, IReadOnlyList<ExpressionSyntax> Arguments)
+    : InvocationSyntax(ClassName.First, Arguments);
+public sealed record MemberCallSyntax(ExpressionSyntax Receiver, Token Method, IReadOnlyList<ExpressionSyntax> Arguments)
+    : InvocationSyntax(Method, Arguments);
+public sealed record UnarySyntax(Token Token, ExpressionSyntax Operand) : ExpressionSyntax(Token);
+public sealed record BinarySyntax(ExpressionSyntax Left, Token Token, ExpressionSyntax Right) : ExpressionSyntax(Token);
+
+public sealed record QualifiedName(Token First, IReadOnlyList<Token> Suffix)
+{
+    public bool IsQualified => Suffix.Count != 0;
+
+    public override string ToString() =>
+        IsQualified ? string.Join(".", Suffix.Prepend(First).Select(static part => part.Text)) : First.Text;
+}

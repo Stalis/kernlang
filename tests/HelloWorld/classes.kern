@@ -1,0 +1,29 @@
+fn main() {
+    print("before")
+    var instance: Greeter = new Greeter()
+    var alias = instance
+    print(alias.ToString())
+    new Greeter()
+    print(new Empty().ToString())
+    new Program()
+}
+
+class Greeter {
+    init() {
+        announce()
+        var empty = new Empty()
+        print(empty.ToString())
+    }
+}
+
+fn announce() {
+    print("ctor")
+}
+
+class Empty {}
+
+class Program {
+    init() {
+        print("user Program")
+    }
+}
