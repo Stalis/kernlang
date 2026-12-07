@@ -20,7 +20,8 @@ try
 
     using var reader = new StringReader(File.ReadAllText(args[0]));
     var syntax = new KernParser(new KernLexer(reader)).Parse();
-    var image = KernIlEmitter.Emit(syntax, name);
+    var bound = KernBinder.Bind(syntax);
+    var image = KernIlEmitter.Emit(bound, name);
 
     var output = Directory.CreateDirectory(args[1]);
     var assemblyPath = Path.Combine(output.FullName, name + ".dll");

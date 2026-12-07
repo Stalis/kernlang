@@ -131,6 +131,30 @@ ExpectError("class A { protected : Int32 }", 1, 21, "Expected Identifier, found 
 ExpectError("class A: {}", 1, 10, "Expected Identifier, found '{'.");
 Console.WriteLine("Parser checks passed.");
 
+var bound = KernBinder.Bind(Parse("""
+    fn main() {
+        var n: Int32 = new Counter().Read(2 + 3)
+        n = System.Math.Abs(n)
+    }
+    class Counter { public fn Read(value: Int32): Int32 { return value } }
+    """));
+var boundDeclaration = (BoundDeclaration)bound.EntryPoint.Body[0];
+var read = (BoundCall)boundDeclaration.Value;
+Equal(bound.Classes.Single().Methods.Single(), read.Method);
+Equal(bound.Classes.Single(), ((BoundNew)read.Receiver!).Class);
+var sumArgument = (BoundBinary)read.Arguments.Single();
+Equal(System.Reflection.Metadata.PrimitiveTypeCode.Int32, sumArgument.Type.Primitive);
+Equal(BoundBinaryOperator.Add, sumArgument.Operator);
+var boundAssignment = (BoundAssignment)bound.EntryPoint.Body[1];
+Equal(boundDeclaration.Variable, ((BoundVariablePlace)boundAssignment.Target).Variable);
+var abs = (BoundClrCall)boundAssignment.Value;
+Equal(typeof(int), abs.Method.ReturnType);
+Equal(typeof(int), abs.Method.GetParameters().Single().ParameterType);
+Equal(new SourcePosition(3, 9), abs.Span.Start);
+ExpectBindingError("fn main() { var n: Int32 = 2147483648 }",
+    "1:28: Numeric literal '2147483648' is out of range for Int32.");
+Console.WriteLine("Binder checks passed.");
+
 static CompilationUnitSyntax Parse(string source)
 {
     using var reader = new StringReader(source);
@@ -151,6 +175,22 @@ static void ExpectError(string source, int line, int column, string message)
     }
 
     throw new InvalidOperationException($"Expected a parse error for {source}.");
+}
+
+static void ExpectBindingError(string source, string message)
+{
+    var syntax = Parse(source);
+    try
+    {
+        KernBinder.Bind(syntax);
+    }
+    catch (CompilationException error)
+    {
+        Equal(message, error.Message);
+        return;
+    }
+
+    throw new InvalidOperationException($"Expected a binding error for {source}.");
 }
 
 static void Equal<T>(T expected, T actual)

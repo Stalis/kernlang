@@ -1,0 +1,655 @@
+using System.Globalization;
+using System.Reflection;
+using System.Reflection.Metadata;
+using System.Text;
+
+namespace Kern.Compiler;
+
+public sealed class KernBinder
+{
+    private readonly Dictionary<string, BoundRoutine> functions = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, ClassScope> classes = new(StringComparer.Ordinal);
+    private readonly Dictionary<PrimitiveTypeCode, MethodInfo> printMethods = new();
+
+    private KernBinder() { }
+
+    public static BoundProgram Bind(CompilationUnitSyntax syntax) => new KernBinder().BindProgram(syntax);
+
+    private BoundProgram BindProgram(CompilationUnitSyntax syntax)
+    {
+        var declaredFunctions = new BoundRoutine[syntax.Functions.Count];
+        for (var i = 0; i < declaredFunctions.Length; i++)
+        {
+            var name = syntax.Functions[i].Name;
+            var routine = new BoundRoutine(name.Text, null, [], KernType.Void, MemberVisibility.Public, BoundSpan.From(name));
+            if (!functions.TryAdd(name.Text, routine))
+                throw Error(name, $"Duplicate function '{name.Text}'.");
+            declaredFunctions[i] = routine;
+        }
+
+        if (!functions.TryGetValue("main", out var entryPoint))
+            throw new CompilationException("Expected an entry point 'fn main()'.");
+
+        var declaredClasses = new BoundClass[syntax.Classes.Count];
+        for (var i = 0; i < declaredClasses.Length; i++)
+        {
+            var name = syntax.Classes[i].Name;
+            var type = new BoundClass(name.Text, BoundSpan.From(name));
+            if (!classes.TryAdd(name.Text, new ClassScope(type)))
+                throw Error(name, $"Duplicate class '{name.Text}'.");
+            declaredClasses[i] = type;
+        }
+
+        foreach (var declaration in syntax.Classes)
+        {
+            if (declaration.BaseName is not { } name)
+                continue;
+            if (!classes.TryGetValue(name.Text, out var baseClass))
+                throw Error(name, $"Unknown base class '{name.Text}'.");
+            classes[declaration.Name.Text].Type.BaseClass = baseClass.Type;
+        }
+
+        ValidateInheritance(syntax.Classes);
+        for (var i = 0; i < declaredClasses.Length; i++)
+            BindMembers(syntax.Classes[i]);
+
+        for (var i = 0; i < declaredFunctions.Length; i++)
+            BindBody(declaredFunctions[i], syntax.Functions[i].Body);
+
+        for (var i = 0; i < declaredClasses.Length; i++)
+        {
+            var declaration = syntax.Classes[i];
+            var type = declaredClasses[i];
+            BindBody(type.Constructor, declaration.Constructor?.Body ?? [], declaration.Constructor?.BaseInitializer);
+            for (var j = 0; j < type.Methods.Count; j++)
+                BindBody(type.Methods[j], declaration.Methods[j].Body);
+        }
+
+        return new BoundProgram(entryPoint, declaredFunctions, declaredClasses);
+    }
+
+    private void BindMembers(ClassSyntax declaration)
+    {
+        var scope = classes[declaration.Name.Text];
+        var type = scope.Type;
+        type.Constructor = new BoundRoutine(".ctor", type, BindParameters(declaration.Constructor?.Parameters ?? []),
+            KernType.Void, MemberVisibility.Public, type.Span);
+
+        var fields = new BoundField[declaration.Fields.Count];
+        for (var i = 0; i < fields.Length; i++)
+        {
+            var field = declaration.Fields[i];
+            var name = field.Name.Text;
+            if (scope.Fields.ContainsKey(name))
+                throw Error(field.Name, $"Duplicate field '{type.Name}.{name}'.");
+            var symbol = new BoundField(name, ResolveType(field.Type), field.Visibility, BoundSpan.From(field.Name));
+            scope.Fields.Add(name, symbol);
+            fields[i] = symbol;
+        }
+        type.Fields = fields;
+
+        var methods = new BoundRoutine[declaration.Methods.Count];
+        for (var i = 0; i < methods.Length; i++)
+        {
+            var method = declaration.Methods[i];
+            var name = method.Name.Text;
+            if (scope.Methods.ContainsKey(name))
+                throw Error(method.Name, $"Duplicate method '{type.Name}.{name}'.");
+            var result = method.ReturnType is { } annotation ? ResolveType(annotation) : KernType.Void;
+            var symbol = new BoundRoutine(name, type, BindParameters(method.Parameters), result, method.Visibility, BoundSpan.From(method.Name));
+            scope.Methods.Add(name, symbol);
+            methods[i] = symbol;
+        }
+        type.Methods = methods;
+    }
+
+    private BoundVariable[] BindParameters(IReadOnlyList<ParameterSyntax> parameters)
+    {
+        if (parameters.Count == 0)
+            return [];
+
+        var result = new BoundVariable[parameters.Count];
+        var names = new HashSet<string>(StringComparer.Ordinal);
+        for (var i = 0; i < parameters.Count; i++)
+        {
+            var parameter = parameters[i];
+            if (!names.Add(parameter.Name.Text))
+                throw Error(parameter.Name, $"Duplicate parameter '{parameter.Name.Text}'.");
+            result[i] = new BoundVariable(parameter.Name.Text, ResolveType(parameter.Type), i, true, BoundSpan.From(parameter.Name));
+        }
+        return result;
+    }
+
+    private void ValidateInheritance(IReadOnlyList<ClassSyntax> declarations)
+    {
+        if (declarations.Count == 0)
+            return;
+
+        var complete = new Dictionary<BoundClass, bool>();
+        foreach (var declaration in declarations)
+        {
+            var root = classes[declaration.Name.Text].Type;
+            BoundClass? type = root;
+            while (type is not null && complete.TryAdd(type, false))
+                type = type.BaseClass;
+
+            if (type is not null && !complete[type])
+                throw Error(declaration.Name, $"Inheritance cycle involving '{type.Name}'.");
+
+            for (type = root; type is not null && !complete[type]; type = type.BaseClass)
+                complete[type] = true;
+        }
+    }
+
+    private void BindBody(BoundRoutine routine, IReadOnlyList<StatementSyntax> statements, BaseInitializerSyntax? initializer = null)
+    {
+        var scope = new RoutineScope(routine);
+        foreach (var parameter in routine.Parameters)
+            scope.Named.Add(parameter.Name, parameter);
+
+        if (routine.IsConstructor)
+        {
+            var owner = routine.Owner!;
+            if (initializer is not null && owner.BaseClass is null)
+                throw Error(initializer.Keyword, "'base' requires a base class.");
+
+            if (owner.BaseClass is { } parent)
+            {
+                var span = initializer is not null ? BoundSpan.From(initializer.Keyword) : routine.Span;
+                routine.BaseArguments = BindKernArguments(parent.Constructor, initializer?.Arguments ?? [], span, scope, 0);
+            }
+        }
+
+        scope.SelfAvailable = true;
+        var body = new BoundStatement[statements.Count];
+        for (var i = 0; i < body.Length; i++)
+            body[i] = BindStatement(statements[i], scope);
+
+        if (!routine.Result.IsVoid && (body.Length == 0 || body[^1] is not BoundReturn))
+            throw Error(routine.Span, $"Method '{routine.Name}' must return a value.");
+
+        routine.Body = body;
+        routine.Locals = scope.Locals;
+    }
+
+    private BoundStatement BindStatement(StatementSyntax statement, RoutineScope scope)
+    {
+        switch (statement)
+        {
+            case VariableSyntax variable:
+            {
+                if (scope.Named.ContainsKey(variable.Name.Text))
+                    throw Error(variable.Name, $"Duplicate variable '{variable.Name.Text}'.");
+
+                var expected = variable.Type is { } annotation ? ResolveType(annotation) : (KernType?)null;
+                var value = BindExpression(variable.Initializer, scope, int32Literals: expected?.Primitive == PrimitiveTypeCode.Int32);
+                if (expected is { } type)
+                    RequireType(variable.Name, type, value.Type, "Variable");
+
+                var span = BoundSpan.From(variable.Name);
+                var symbol = new BoundVariable(variable.Name.Text, expected ?? value.Type, scope.Locals.Count, false, span);
+                scope.Named.Add(symbol.Name, symbol);
+                scope.Locals.Add(symbol);
+                return new BoundDeclaration(symbol, value, span);
+            }
+            case AssignmentSyntax assignment:
+                return BindAssignment(assignment, scope);
+            case CallStatementSyntax statementCall:
+                var call = BindInvocation(statementCall.Call, scope, 0);
+                return new BoundExpressionStatement(call, call.Span);
+            case ReturnSyntax exit:
+                return BindReturn(exit, scope);
+            default:
+                throw new CompilationException("Unsupported statement.");
+        }
+    }
+
+    private BoundReturn BindReturn(ReturnSyntax exit, RoutineScope scope)
+    {
+        var expected = scope.Routine.Result;
+        var span = BoundSpan.From(exit.Keyword);
+        if (exit.Value is null)
+        {
+            if (!expected.IsVoid)
+                throw Error(exit.Keyword, "Expected a return value.");
+            return new BoundReturn(null, span);
+        }
+
+        if (expected.IsVoid)
+            throw Error(exit.Keyword, "Cannot return a value from a void member.");
+
+        var value = BindExpression(exit.Value, scope, int32Literals: expected.Primitive == PrimitiveTypeCode.Int32);
+        if (!IsAssignable(expected, value.Type))
+            throw Error(exit.Value.Token, $"Return value requires {expected}, found {value.Type}.");
+        return new BoundReturn(value, span);
+    }
+
+    private BoundAssignment BindAssignment(AssignmentSyntax assignment, RoutineScope scope)
+    {
+        BoundPlace target;
+        Token site;
+        if (assignment.Target is NameSyntax name)
+        {
+            if (!name.Name.IsQualified)
+            {
+                site = name.Token;
+                if (site.Text == "self")
+                    throw Error(site, "Cannot assign to 'self'.");
+                var variable = FindVariable(site, scope);
+                if (variable.IsParameter)
+                    throw Error(site, $"Cannot assign to parameter '{site.Text}'.");
+                target = new BoundVariablePlace(variable, BoundSpan.From(site));
+            }
+            else
+            {
+                var receiver = BindName(name.Name, scope, name.Name.Suffix.Count - 1);
+                site = name.Name.Suffix[^1];
+                target = BindField(receiver, site, scope.Routine.Owner);
+            }
+        }
+        else if (assignment.Target is FieldAccessSyntax field)
+        {
+            site = field.Field;
+            target = BindField(BindExpression(field.Receiver, scope), site, scope.Routine.Owner);
+        }
+        else
+        {
+            throw Error(assignment.Target.Token, "Expected a variable or field as assignment target.");
+        }
+
+        var value = BindExpression(assignment.Value, scope, int32Literals: target.Type.Primitive == PrimitiveTypeCode.Int32);
+        RequireType(site, target.Type, value.Type, target is BoundFieldPlace ? "Field" : "Variable");
+        return new BoundAssignment(target, value, target.Span);
+    }
+
+    private BoundExpression BindName(QualifiedName name, RoutineScope scope, int fieldCount)
+    {
+        BoundExpression value;
+        var span = BoundSpan.From(name.First);
+        if (name.First.Text == "self")
+        {
+            var owner = scope.Routine.Owner ?? throw Error(name.First, "'self' is only available in an instance member.");
+            if (!scope.SelfAvailable)
+                throw Error(name.First, "'self' is not available in base constructor arguments.");
+            value = new BoundSelf(new KernType(default, owner), span);
+        }
+        else
+        {
+            value = new BoundVariablePlace(FindVariable(name.First, scope), span);
+        }
+
+        for (var i = 0; i < fieldCount; i++)
+            value = BindField(value, name.Suffix[i], scope.Routine.Owner);
+        return value;
+    }
+
+    private BoundFieldPlace BindField(BoundExpression receiver, Token name, BoundClass? owner)
+    {
+        for (var type = receiver.Type.Class; type is not null; type = type.BaseClass)
+        {
+            if (!classes[type.Name].Fields.TryGetValue(name.Text, out var field))
+                continue;
+            CheckAccess(name, "Field", field.Visibility, type, receiver.Type.Class, owner);
+            return new BoundFieldPlace(receiver, field, BoundSpan.From(name));
+        }
+        throw Error(name, $"Type '{receiver.Type}' has no field '{name.Text}'.");
+    }
+
+    private static void CheckAccess(Token name, string member, MemberVisibility visibility, BoundClass declaring,
+        BoundClass? receiver, BoundClass? owner)
+    {
+        if (visibility == MemberVisibility.Private && declaring != owner)
+            throw Error(name, $"{member} '{declaring.Name}.{name.Text}' is private.");
+        if (visibility != MemberVisibility.Protected)
+            return;
+
+        if (owner is null || !IsSameOrDerived(owner, declaring))
+            throw Error(name, $"{member} '{declaring.Name}.{name.Text}' is protected.");
+        if (!IsSameOrDerived(receiver, owner))
+            throw Error(name, $"Protected {member.ToLowerInvariant()} '{declaring.Name}.{name.Text}' requires a receiver of type '{owner.Name}' or a subclass.");
+    }
+
+    private BoundExpression BindInvocation(InvocationSyntax call, RoutineScope scope, int depth)
+    {
+        var span = BoundSpan.From(call.Token);
+        if (call is NewSyntax creation)
+        {
+            var className = creation.ClassName;
+            if (className.IsQualified || !classes.TryGetValue(className.First.Text, out var type))
+                throw Error(creation.Token, $"Unknown Kern class '{className}'.");
+            return new BoundNew(type.Type, BindKernArguments(type.Type.Constructor, call.Arguments, span, scope, depth), span);
+        }
+
+        if (call is MemberCallSyntax member)
+            return BindInstanceCall(call, member.Method, BindExpression(member.Receiver, scope, depth + 1), scope, depth);
+
+        var name = ((CallSyntax)call).Callee;
+        if (!name.IsQualified)
+        {
+            if (functions.TryGetValue(name.First.Text, out var function))
+            {
+                if (call.Arguments.Count != 0)
+                    throw Error(name.First, $"Function '{name.First.Text}' takes no arguments.");
+                return new BoundCall(function, null, [], span);
+            }
+
+            if (name.First.Text != "print")
+                throw Error(name.First, $"Unknown function '{name.First.Text}'.");
+            if (call.Arguments.Count != 1)
+                throw Error(name.First, "'print' takes exactly one argument.");
+
+            var argument = BindExpression(call.Arguments[0], scope);
+            var code = ClrArgument(argument.Type, call.Arguments[0].Token);
+            if (!printMethods.TryGetValue(code, out var method))
+            {
+                method = BindClrMethod(typeof(Console), nameof(Console.WriteLine), [code], name.First, instance: false).Method;
+                printMethods.Add(code, method);
+            }
+            return new BoundClrCall(method, typeof(Console), null, [argument], KernType.Void, span);
+        }
+
+        var methodName = name.Suffix[^1];
+        if (scope.Named.ContainsKey(name.First.Text) || name.First.Text == "self")
+            return BindInstanceCall(call, methodName, BindName(name, scope, name.Suffix.Count - 1), scope, depth);
+
+        var typeName = name.Suffix.Count == 1 ? name.First.Text
+            : name.First.Text + "." + string.Join(".", name.Suffix.Take(name.Suffix.Count - 1).Select(static part => part.Text));
+        var clrType = FindClrType(typeName) ?? throw Error(name.First, $"Unknown .NET type '{typeName}'.");
+        return BindClrCall(call, methodName.Text, clrType, null, scope, depth);
+    }
+
+    private BoundExpression BindInstanceCall(InvocationSyntax call, Token name, BoundExpression receiver, RoutineScope scope, int depth)
+    {
+        for (var type = receiver.Type.Class; type is not null; type = type.BaseClass)
+        {
+            if (!classes[type.Name].Methods.TryGetValue(name.Text, out var method))
+                continue;
+            CheckAccess(name, "Method", method.Visibility, type, receiver.Type.Class, scope.Routine.Owner);
+            var span = BoundSpan.From(name);
+            return new BoundCall(method, receiver, BindKernArguments(method, call.Arguments, span, scope, depth), span);
+        }
+
+        return BindClrCall(call, name.Text, ClrReceiverType(receiver.Type), receiver, scope, depth);
+    }
+
+    private BoundExpression[] BindKernArguments(BoundRoutine routine, IReadOnlyList<ExpressionSyntax> arguments,
+        BoundSpan site, RoutineScope scope, int depth)
+    {
+        var parameters = routine.Parameters;
+        if (arguments.Count != parameters.Count)
+        {
+            var detail = parameters.Count == 0 ? "takes no arguments" : $"expects {parameters.Count} argument(s), got {arguments.Count}";
+            var target = routine.IsConstructor ? $"Constructor for '{routine.Owner!.Name}'" : $"Method '{routine.Owner!.Name}.{routine.Name}'";
+            throw Error(site, $"{target} {detail}.");
+        }
+
+        if (arguments.Count == 0)
+            return [];
+        var bound = new BoundExpression[arguments.Count];
+        for (var i = 0; i < arguments.Count; i++)
+        {
+            var parameter = parameters[i];
+            var argument = arguments[i];
+            var value = BindExpression(argument, scope, depth + 1, int32Literals: parameter.Type.Primitive == PrimitiveTypeCode.Int32);
+            if (!IsAssignable(parameter.Type, value.Type))
+                throw Error(argument.Token, $"Argument '{parameter.Name}' requires {parameter.Type}, found {value.Type}.");
+            bound[i] = value;
+        }
+        return bound;
+    }
+
+    private BoundClrCall BindClrCall(InvocationSyntax call, string name, Type type, BoundExpression? receiver, RoutineScope scope, int depth)
+    {
+        var count = call.Arguments.Count;
+        BoundExpression[] arguments = count == 0 ? [] : new BoundExpression[count];
+        Span<PrimitiveTypeCode> signature = count <= 16 ? stackalloc PrimitiveTypeCode[count] : new PrimitiveTypeCode[count];
+        for (var i = 0; i < count; i++)
+        {
+            var syntax = call.Arguments[i];
+            arguments[i] = BindExpression(syntax, scope, depth + 1);
+            signature[i] = ClrArgument(arguments[i].Type, syntax.Token);
+        }
+        var (method, result) = BindClrMethod(type, name, signature, call.Token, instance: receiver is not null);
+        return new BoundClrCall(method, type, receiver, arguments, result, BoundSpan.From(call.Token));
+    }
+
+    private static (MethodInfo Method, KernType Result) BindClrMethod(Type type, string name, ReadOnlySpan<PrimitiveTypeCode> signature,
+        Token site, bool instance)
+    {
+        MethodInfo? match = null;
+        var result = KernType.Void;
+        var flags = BindingFlags.Public | (instance ? BindingFlags.Instance : BindingFlags.Static | BindingFlags.FlattenHierarchy);
+        foreach (var member in type.GetMember(name, MemberTypes.Method, flags))
+        {
+            var method = (MethodInfo)member;
+            if (method.IsGenericMethod || method.IsAbstract || !method.DeclaringType!.IsPublic ||
+                (method.CallingConvention & CallingConventions.VarArgs) != 0)
+                continue;
+
+            var candidateResult = ClrValueType(method.ReturnType);
+            if ((candidateResult is null && method.ReturnType != typeof(void)) || !Matches(method, signature))
+                continue;
+            if (match is not null)
+                throw Error(site, $"Ambiguous {(instance ? "instance" : "static")} .NET overload for '{type.FullName}.{name}'.");
+
+            match = method;
+            result = candidateResult is { } code ? new KernType(code) : KernType.Void;
+        }
+        if (match is null)
+            throw Error(site, $"No supported {(instance ? "instance" : "static")} .NET overload for '{type.FullName}.{name}' matches the argument types.");
+        return (match, result);
+    }
+
+    private static bool Matches(MethodInfo method, ReadOnlySpan<PrimitiveTypeCode> signature)
+    {
+        var parameters = method.GetParameters();
+        if (parameters.Length != signature.Length)
+            return false;
+        for (var i = 0; i < parameters.Length; i++)
+        {
+            if (ClrValueType(parameters[i].ParameterType) != signature[i])
+                return false;
+        }
+        return true;
+    }
+
+    private BoundExpression BindExpression(ExpressionSyntax expression, RoutineScope scope, int depth = 0, bool int32Literals = false)
+    {
+        var token = expression.Token;
+        if (depth >= ExpressionSyntax.MaxDepth)
+            throw Error(token, "Expression exceeds the nesting limit.");
+
+        var span = BoundSpan.From(token);
+        switch (expression)
+        {
+            case NameSyntax name:
+                return BindName(name.Name, scope, name.Name.Suffix.Count);
+            case FieldAccessSyntax field:
+                return BindField(BindExpression(field.Receiver, scope, depth + 1), field.Field, scope.Routine.Owner);
+            case AtomSyntax:
+                return BindLiteral(token, span, int32Literals);
+            case CallSyntax { Callee.IsQualified: false } call:
+                throw Error(token, $"Call '{call.Callee}' cannot be used as a value.");
+            case InvocationSyntax call:
+                var invocation = BindInvocation(call, scope, depth);
+                return !invocation.Type.IsVoid ? invocation
+                    : throw Error(token, $"Void call '{(call is CallSyntax named ? named.Callee.ToString() : token.Text)}' cannot be used as a value.");
+            case UnarySyntax unary:
+                if (token.Text == "-" && unary.Operand is AtomSyntax { Token.Kind: TokenKind.LiteralNumber } number &&
+                    ulong.TryParse(number.Token.Text, NumberStyles.None, CultureInfo.InvariantCulture, out var magnitude) &&
+                    magnitude == (int32Literals ? 1UL << 31 : 1UL << 63))
+                {
+                    return int32Literals ? new BoundInteger(int.MinValue, new KernType(PrimitiveTypeCode.Int32), span)
+                        : new BoundInteger(long.MinValue, new KernType(PrimitiveTypeCode.Int64), span);
+                }
+
+                var operand = BindExpression(unary.Operand, scope, depth + 1, int32Literals);
+                if (!IsNumeric(operand.Type))
+                    throw Error(token, $"Operator '{token.Text}' requires a numeric operand.");
+                return token.Text == "-" ? new BoundNegation(operand, span) : operand;
+            case BinarySyntax binary:
+                var left = BindExpression(binary.Left, scope, depth + 1, int32Literals);
+                var right = BindExpression(binary.Right, scope, depth + 1, int32Literals);
+                if (!IsNumeric(left.Type) || left.Type != right.Type)
+                    throw Error(token, $"Operator '{token.Text}' requires two numbers of the same type.");
+                var op = token.Text switch
+                {
+                    "+" => BoundBinaryOperator.Add,
+                    "-" => BoundBinaryOperator.Subtract,
+                    "*" => BoundBinaryOperator.Multiply,
+                    "/" => BoundBinaryOperator.Divide,
+                    "%" => BoundBinaryOperator.Remainder,
+                    _ => throw Error(token, $"Unsupported operator '{token.Text}'."),
+                };
+                return new BoundBinary(left, op, right, span);
+            default:
+                throw Error(token, "Unsupported expression.");
+        }
+    }
+
+    private static bool IsNumeric(KernType type) =>
+        type.Primitive is PrimitiveTypeCode.Int32 or PrimitiveTypeCode.Int64 or PrimitiveTypeCode.Double;
+
+    private static PrimitiveTypeCode ClrArgument(KernType value, Token site) =>
+        value.Class is null ? value.Primitive : throw Error(site, $"Kern class '{value}' cannot be passed as a .NET argument.");
+
+    private static BoundVariable FindVariable(Token name, RoutineScope scope) =>
+        scope.Named.TryGetValue(name.Text, out var local) ? local : throw Error(name, $"Unknown variable '{name.Text}'.");
+
+    private KernType ResolveType(QualifiedName name)
+    {
+        if (!name.IsQualified && classes.TryGetValue(name.First.Text, out var type))
+            return new KernType(default, type.Type);
+
+        return new KernType((name.IsQualified ? null : name.First.Text) switch
+        {
+            "i64" => PrimitiveTypeCode.Int64,
+            "f64" => PrimitiveTypeCode.Double,
+            "char" => PrimitiveTypeCode.Char,
+            "string" => PrimitiveTypeCode.String,
+            _ => ClrValueType(FindClrType(name.ToString())) ?? throw Error(name.First, $"Unknown or unsupported type '{name}'."),
+        });
+    }
+
+    private static Type? FindClrType(string name)
+    {
+        if (!name.Contains('.'))
+            name = "System." + name;
+
+        // shortcut: reference the core library and console assembly until Kern supports explicit assembly references.
+        var type = typeof(object).Assembly.GetType(name) ?? typeof(Console).Assembly.GetType(name);
+        return type is { IsPublic: true, ContainsGenericParameters: false } ? type : null;
+    }
+
+    private static PrimitiveTypeCode? ClrValueType(Type? type)
+    {
+        if (type is null || type.IsEnum)
+            return null;
+        return Type.GetTypeCode(type) switch
+        {
+            TypeCode.Boolean => PrimitiveTypeCode.Boolean,
+            TypeCode.Char => PrimitiveTypeCode.Char,
+            TypeCode.Int32 => PrimitiveTypeCode.Int32,
+            TypeCode.Int64 => PrimitiveTypeCode.Int64,
+            TypeCode.Double => PrimitiveTypeCode.Double,
+            TypeCode.String => PrimitiveTypeCode.String,
+            _ => null,
+        };
+    }
+
+    private static Type ClrReceiverType(KernType type) => type.Class is not null ? typeof(object) : type.Primitive switch
+    {
+        PrimitiveTypeCode.Boolean => typeof(bool),
+        PrimitiveTypeCode.Char => typeof(char),
+        PrimitiveTypeCode.Int32 => typeof(int),
+        PrimitiveTypeCode.Int64 => typeof(long),
+        PrimitiveTypeCode.Double => typeof(double),
+        PrimitiveTypeCode.String => typeof(string),
+        _ => throw new ArgumentOutOfRangeException(nameof(type), type, "Unsupported CLR value type."),
+    };
+
+    private static void RequireType(Token name, KernType expected, KernType actual, string subject)
+    {
+        if (!IsAssignable(expected, actual))
+            throw Error(name, $"{subject} '{name.Text}' requires {expected}, found {actual}.");
+    }
+
+    private static bool IsAssignable(KernType expected, KernType actual) =>
+        expected == actual || (expected.Class is { } target && IsSameOrDerived(actual.Class, target));
+
+    private static bool IsSameOrDerived(BoundClass? type, BoundClass target)
+    {
+        for (; type is not null; type = type.BaseClass)
+        {
+            if (type == target)
+                return true;
+        }
+        return false;
+    }
+
+    private static BoundExpression BindLiteral(Token literal, BoundSpan span, bool int32Literals)
+    {
+        var text = literal.Text;
+        switch (literal.Kind)
+        {
+            case TokenKind.LiteralString:
+                return new BoundString(DecodeString(text.AsSpan(1, text.Length - 2)), span);
+            case TokenKind.LiteralChar:
+                return new BoundInteger(text[1] == '\\' ? DecodeEscape(text[2]) : text[1], new KernType(PrimitiveTypeCode.Char), span);
+            case TokenKind.LiteralNumber:
+                if (long.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out var integer))
+                {
+                    if (int32Literals && integer > int.MaxValue)
+                        throw Error(literal, $"Numeric literal '{text}' is out of range for Int32.");
+                    return new BoundInteger(integer, new KernType(int32Literals ? PrimitiveTypeCode.Int32 : PrimitiveTypeCode.Int64), span);
+                }
+                if ((text.Contains('.') || text.Contains('e') || text.Contains('E')) &&
+                    double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var real) && double.IsFinite(real))
+                    return new BoundReal(real, span);
+                throw Error(literal, $"Numeric literal '{text}' is out of range.");
+            default:
+                throw Error(literal, $"Expected a literal, found '{text}'.");
+        }
+    }
+
+    private static string DecodeString(ReadOnlySpan<char> contents)
+    {
+        if (!contents.Contains('\\'))
+            return new string(contents);
+
+        var result = new StringBuilder();
+        for (var i = 0; i < contents.Length; i++)
+            result.Append(contents[i] == '\\' ? DecodeEscape(contents[++i]) : contents[i]);
+        return result.ToString();
+    }
+
+    private static char DecodeEscape(char c) => c switch
+    {
+        '0' => '\0',
+        'n' => '\n',
+        'r' => '\r',
+        't' => '\t',
+        _ => c, // The lexer admits only these escapes and escaped quotes/backslashes.
+    };
+
+    private static CompilationException Error(Token token, string message) => Error(BoundSpan.From(token), message);
+    private static CompilationException Error(BoundSpan span, string message) =>
+        new($"{span.Start.Line}:{span.Start.Column}: {message}");
+
+    private sealed class ClassScope(BoundClass type)
+    {
+        public BoundClass Type { get; } = type;
+        public Dictionary<string, BoundField> Fields { get; } = new(StringComparer.Ordinal);
+        public Dictionary<string, BoundRoutine> Methods { get; } = new(StringComparer.Ordinal);
+    }
+
+    private sealed class RoutineScope(BoundRoutine routine)
+    {
+        public BoundRoutine Routine { get; } = routine;
+        public bool SelfAvailable { get; set; }
+        public Dictionary<string, BoundVariable> Named { get; } = new(StringComparer.Ordinal);
+        public List<BoundVariable> Locals { get; } = [];
+    }
+}
+
+public sealed class CompilationException(string message) : Exception(message);
