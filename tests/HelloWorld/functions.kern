@@ -1,0 +1,38 @@
+fn main() {
+    print(combine(trace("left", 4), trace("right", 3)))
+    trace("discarded", 0)
+    print(hex(42))
+    print(answer().value)
+    log(identity(answer()).value)
+}
+
+fn combine(a: Int32, b: Int32): Int32 {
+    return a * 10 + b
+}
+
+fn trace(label: string, value: Int32): Int32 {
+    print(label)
+    return value
+}
+
+fn hex(value: Int32): System.String {
+    return value.ToString("X")
+}
+
+fn answer(): Box {
+    return new Box(42)
+}
+
+fn identity(box: Box): Box {
+    return box
+}
+
+fn log(value: Int32) {
+    print(value)
+    return
+}
+
+class Box {
+    public value: Int32
+    init(value: Int32) { self.value = value }
+}

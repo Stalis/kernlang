@@ -37,6 +37,9 @@
     <TestCase Include="methods">
       <Expected>42;42;48;7;3</Expected>
     </TestCase>
+    <TestCase Include="functions">
+      <Expected>left;right;43;discarded;2A;42;42</Expected>
+    </TestCase>
     <RejectCase Include="invalid">
       <Source>this is not valid Kern source @?!</Source>
       <Expected>1:1: Expected 'fn', found 'this'.</Expected>
@@ -216,6 +219,38 @@
     <RejectCase Include="void-member-return">
       <Source>fn main() {} class A { public fn set() { return 1 } }</Source>
       <Expected>1:42: Cannot return a value from a void member.</Expected>
+    </RejectCase>
+    <RejectCase Include="function-arity">
+      <Source>fn main() { combine(1) } fn combine(a: Int32, b: Int32): Int32 { return a + b }</Source>
+      <Expected>1:13: Function 'combine' expects 2 argument(s), got 1.</Expected>
+    </RejectCase>
+    <RejectCase Include="function-argument-type">
+      <Source>fn main() { combine(&quot;bad&quot;, 1) } fn combine(a: Int32, b: Int32): Int32 { return a + b }</Source>
+      <Expected>1:21: Argument 'a' requires Int32, found String.</Expected>
+    </RejectCase>
+    <RejectCase Include="function-missing-return">
+      <Source>fn main() {} fn total(): Int32 {}</Source>
+      <Expected>1:17: Function 'total' must return a value.</Expected>
+    </RejectCase>
+    <RejectCase Include="function-wrong-return">
+      <Source>fn main() {} fn total(): Int32 { return &quot;bad&quot; }</Source>
+      <Expected>1:41: Return value requires Int32, found String.</Expected>
+    </RejectCase>
+    <RejectCase Include="function-void-value">
+      <Source>fn main() { var n = log(1) } fn log(n: Int32) { print(n) }</Source>
+      <Expected>1:21: Void call 'log' cannot be used as a value.</Expected>
+    </RejectCase>
+    <RejectCase Include="function-parameter-assignment">
+      <Source>fn main() {} fn set(n: Int32) { n = 2 }</Source>
+      <Expected>1:33: Cannot assign to parameter 'n'.</Expected>
+    </RejectCase>
+    <RejectCase Include="main-parameters">
+      <Source>fn main(n: Int32) {}</Source>
+      <Expected>1:4: Entry point 'main' must have no parameters or return type.</Expected>
+    </RejectCase>
+    <RejectCase Include="main-return-type">
+      <Source>fn main(): Int32 { return 1 }</Source>
+      <Expected>1:4: Entry point 'main' must have no parameters or return type.</Expected>
     </RejectCase>
   </ItemGroup>
   <Target Name="Test">

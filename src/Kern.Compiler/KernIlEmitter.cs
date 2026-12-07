@@ -279,9 +279,9 @@ public sealed class KernIlEmitter : IlEmitter
         if (variable.IsParameter)
         {
             if (address)
-                il.LoadArgumentAddress(variable.Ordinal + 1);
+                il.LoadArgumentAddress(variable.Ordinal);
             else
-                il.LoadArgument(variable.Ordinal + 1);
+                il.LoadArgument(variable.Ordinal);
         }
         else if (address)
             il.LoadLocalAddress(variable.Ordinal);

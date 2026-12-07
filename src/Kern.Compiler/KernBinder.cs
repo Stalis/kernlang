@@ -17,19 +17,6 @@ public sealed class KernBinder
 
     private BoundProgram BindProgram(CompilationUnitSyntax syntax)
     {
-        var declaredFunctions = new BoundRoutine[syntax.Functions.Count];
-        for (var i = 0; i < declaredFunctions.Length; i++)
-        {
-            var name = syntax.Functions[i].Name;
-            var routine = new BoundRoutine(name.Text, null, [], KernType.Void, MemberVisibility.Public, BoundSpan.From(name));
-            if (!functions.TryAdd(name.Text, routine))
-                throw Error(name, $"Duplicate function '{name.Text}'.");
-            declaredFunctions[i] = routine;
-        }
-
-        if (!functions.TryGetValue("main", out var entryPoint))
-            throw new CompilationException("Expected an entry point 'fn main()'.");
-
         var declaredClasses = new BoundClass[syntax.Classes.Count];
         for (var i = 0; i < declaredClasses.Length; i++)
         {
@@ -39,6 +26,26 @@ public sealed class KernBinder
                 throw Error(name, $"Duplicate class '{name.Text}'.");
             declaredClasses[i] = type;
         }
+
+        var declaredFunctions = new BoundRoutine[syntax.Functions.Count];
+        for (var i = 0; i < declaredFunctions.Length; i++)
+        {
+            var function = syntax.Functions[i];
+            var name = function.Name;
+            if (functions.ContainsKey(name.Text))
+                throw Error(name, $"Duplicate function '{name.Text}'.");
+            if (name.Text == "main" && (function.Parameters.Count != 0 || function.ReturnType is not null))
+                throw Error(name, "Entry point 'main' must have no parameters or return type.");
+
+            var result = function.ReturnType is { } annotation ? ResolveType(annotation) : KernType.Void;
+            var routine = new BoundRoutine(name.Text, null, BindParameters(function.Parameters, firstArgument: 0),
+                result, MemberVisibility.Public, BoundSpan.From(name));
+            functions.Add(name.Text, routine);
+            declaredFunctions[i] = routine;
+        }
+
+        if (!functions.TryGetValue("main", out var entryPoint))
+            throw new CompilationException("Expected an entry point 'fn main()'.");
 
         foreach (var declaration in syntax.Classes)
         {
@@ -72,7 +79,7 @@ public sealed class KernBinder
     {
         var scope = classes[declaration.Name.Text];
         var type = scope.Type;
-        type.Constructor = new BoundRoutine(".ctor", type, BindParameters(declaration.Constructor?.Parameters ?? []),
+        type.Constructor = new BoundRoutine(".ctor", type, BindParameters(declaration.Constructor?.Parameters ?? [], firstArgument: 1),
             KernType.Void, MemberVisibility.Public, type.Span);
 
         var fields = new BoundField[declaration.Fields.Count];
@@ -96,14 +103,15 @@ public sealed class KernBinder
             if (scope.Methods.ContainsKey(name))
                 throw Error(method.Name, $"Duplicate method '{type.Name}.{name}'.");
             var result = method.ReturnType is { } annotation ? ResolveType(annotation) : KernType.Void;
-            var symbol = new BoundRoutine(name, type, BindParameters(method.Parameters), result, method.Visibility, BoundSpan.From(method.Name));
+            var symbol = new BoundRoutine(name, type, BindParameters(method.Parameters, firstArgument: 1),
+                result, method.Visibility, BoundSpan.From(method.Name));
             scope.Methods.Add(name, symbol);
             methods[i] = symbol;
         }
         type.Methods = methods;
     }
 
-    private BoundVariable[] BindParameters(IReadOnlyList<ParameterSyntax> parameters)
+    private BoundVariable[] BindParameters(IReadOnlyList<ParameterSyntax> parameters, int firstArgument)
     {
         if (parameters.Count == 0)
             return [];
@@ -115,7 +123,7 @@ public sealed class KernBinder
             var parameter = parameters[i];
             if (!names.Add(parameter.Name.Text))
                 throw Error(parameter.Name, $"Duplicate parameter '{parameter.Name.Text}'.");
-            result[i] = new BoundVariable(parameter.Name.Text, ResolveType(parameter.Type), i, true, BoundSpan.From(parameter.Name));
+            result[i] = new BoundVariable(parameter.Name.Text, ResolveType(parameter.Type), firstArgument + i, true, BoundSpan.From(parameter.Name));
         }
         return result;
     }
@@ -166,7 +174,7 @@ public sealed class KernBinder
             body[i] = BindStatement(statements[i], scope);
 
         if (!routine.Result.IsVoid && (body.Length == 0 || body[^1] is not BoundReturn))
-            throw Error(routine.Span, $"Method '{routine.Name}' must return a value.");
+            throw Error(routine.Span, $"{(routine.Owner is null ? "Function" : "Method")} '{routine.Name}' must return a value.");
 
         routine.Body = body;
         routine.Locals = scope.Locals;
@@ -327,11 +335,7 @@ public sealed class KernBinder
         if (!name.IsQualified)
         {
             if (functions.TryGetValue(name.First.Text, out var function))
-            {
-                if (call.Arguments.Count != 0)
-                    throw Error(name.First, $"Function '{name.First.Text}' takes no arguments.");
-                return new BoundCall(function, null, [], span);
-            }
+                return new BoundCall(function, null, BindKernArguments(function, call.Arguments, span, scope, depth), span);
 
             if (name.First.Text != "print")
                 throw Error(name.First, $"Unknown function '{name.First.Text}'.");
@@ -379,7 +383,8 @@ public sealed class KernBinder
         if (arguments.Count != parameters.Count)
         {
             var detail = parameters.Count == 0 ? "takes no arguments" : $"expects {parameters.Count} argument(s), got {arguments.Count}";
-            var target = routine.IsConstructor ? $"Constructor for '{routine.Owner!.Name}'" : $"Method '{routine.Owner!.Name}.{routine.Name}'";
+            var target = routine.Owner is null ? $"Function '{routine.Name}'"
+                : routine.IsConstructor ? $"Constructor for '{routine.Owner.Name}'" : $"Method '{routine.Owner.Name}.{routine.Name}'";
             throw Error(site, $"{target} {detail}.");
         }
 
@@ -468,8 +473,6 @@ public sealed class KernBinder
                 return BindField(BindExpression(field.Receiver, scope, depth + 1), field.Field, scope.Routine.Owner);
             case AtomSyntax:
                 return BindLiteral(token, span, int32Literals);
-            case CallSyntax { Callee.IsQualified: false } call:
-                throw Error(token, $"Call '{call.Callee}' cannot be used as a value.");
             case InvocationSyntax call:
                 var invocation = BindInvocation(call, scope, depth);
                 return !invocation.Type.IsVoid ? invocation

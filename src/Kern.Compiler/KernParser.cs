@@ -2,7 +2,6 @@ namespace Kern.Compiler;
 
 public sealed class KernParser(ITokenStream tokens) : Parser(tokens)
 {
-    // shortcut: top-level functions are parameterless and return no value.
     public CompilationUnitSyntax Parse()
     {
         var functions = new List<FunctionSyntax>();
@@ -22,9 +21,9 @@ public sealed class KernParser(ITokenStream tokens) : Parser(tokens)
     {
         Expect(TokenKind.Keyword, "fn");
         var name = Expect(TokenKind.Identifier);
-        Expect(TokenKind.LeftParenthesis, "(");
-        Expect(TokenKind.RightParenthesis, ")");
-        return new FunctionSyntax(name, ParseBody());
+        var parameters = ParseParameters();
+        var result = TryRead(TokenKind.Colon) ? ParseName(Expect(TokenKind.Identifier)) : null;
+        return new FunctionSyntax(name, parameters, result, ParseBody());
     }
 
     private ClassSyntax ParseClass()
@@ -274,7 +273,8 @@ public sealed class KernParser(ITokenStream tokens) : Parser(tokens)
 }
 
 public sealed record CompilationUnitSyntax(IReadOnlyList<FunctionSyntax> Functions, IReadOnlyList<ClassSyntax> Classes);
-public sealed record FunctionSyntax(Token Name, IReadOnlyList<StatementSyntax> Body);
+public sealed record FunctionSyntax(Token Name, IReadOnlyList<ParameterSyntax> Parameters, QualifiedName? ReturnType,
+    IReadOnlyList<StatementSyntax> Body);
 public sealed record ClassSyntax(Token Name, Token? BaseName, IReadOnlyList<FieldSyntax> Fields, ConstructorSyntax? Constructor,
     IReadOnlyList<MethodSyntax> Methods);
 public sealed record MethodSyntax(Token Name, IReadOnlyList<ParameterSyntax> Parameters, QualifiedName? ReturnType,
