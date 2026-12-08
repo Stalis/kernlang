@@ -11,6 +11,7 @@ public readonly record struct BoundSpan(SourcePosition Start, int Length)
 public readonly record struct KernType(PrimitiveTypeCode Primitive, BoundClass? Class = null)
 {
     public static readonly KernType Void = new(PrimitiveTypeCode.Void);
+    public static readonly KernType Boolean = new(PrimitiveTypeCode.Boolean);
     public bool IsVoid => this == Void;
     public override string ToString() => Class?.Name ?? Primitive.ToString();
 }
@@ -67,9 +68,15 @@ public sealed record BoundInteger(long Value, KernType Type, BoundSpan Span) : B
 public sealed record BoundReal(double Value, BoundSpan Span) : BoundExpression(new KernType(PrimitiveTypeCode.Double), Span);
 public sealed record BoundString(string Value, BoundSpan Span) : BoundExpression(new KernType(PrimitiveTypeCode.String), Span);
 public sealed record BoundNegation(BoundExpression Operand, BoundSpan Span) : BoundExpression(Operand.Type, Span);
-public enum BoundBinaryOperator { Add, Subtract, Multiply, Divide, Remainder }
-public sealed record BoundBinary(BoundExpression Left, BoundBinaryOperator Operator, BoundExpression Right, BoundSpan Span)
-    : BoundExpression(Left.Type, Span);
+public sealed record BoundLogicalNot(BoundExpression Operand, BoundSpan Span) : BoundExpression(KernType.Boolean, Span);
+public enum BoundBinaryOperator
+{
+    Add, Subtract, Multiply, Divide, Remainder,
+    Equal, NotEqual, Less, LessOrEqual, Greater, GreaterOrEqual,
+    LogicalAnd, LogicalOr,
+}
+public sealed record BoundBinary(BoundExpression Left, BoundBinaryOperator Operator, BoundExpression Right, KernType Type,
+    BoundSpan Span) : BoundExpression(Type, Span);
 public sealed record BoundNew(BoundClass Class, IReadOnlyList<BoundExpression> Arguments, BoundSpan Span)
     : BoundExpression(new KernType(default, Class), Span);
 public sealed record BoundCall(BoundRoutine Method, BoundExpression? Receiver, IReadOnlyList<BoundExpression> Arguments, BoundSpan Span)

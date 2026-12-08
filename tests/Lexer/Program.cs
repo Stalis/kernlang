@@ -53,6 +53,10 @@ ExpectTokens("");
 ExpectTokens("\"\\", (TokenKind.BadToken, "\"\\"));
 ExpectTokens("// at EOF", (TokenKind.Comment, "// at EOF"));
 ExpectTokens("var var2", (TokenKind.Keyword, "var"), (TokenKind.Identifier, "var2"));
+ExpectTokens("true||false&&!flag==false != true >= <= >", (TokenKind.Keyword, "true"), (TokenKind.Operator, "||"),
+    (TokenKind.Keyword, "false"), (TokenKind.Operator, "&&"), (TokenKind.Operator, "!"), (TokenKind.Identifier, "flag"),
+    (TokenKind.Operator, "=="), (TokenKind.Keyword, "false"), (TokenKind.Operator, "!="), (TokenKind.Keyword, "true"),
+    (TokenKind.Operator, ">="), (TokenKind.Operator, "<="), (TokenKind.Operator, ">"));
 
 Console.WriteLine("Lexer checks passed.");
 

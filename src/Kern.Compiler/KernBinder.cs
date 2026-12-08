@@ -487,27 +487,78 @@ public sealed class KernBinder
                 }
 
                 var operand = BindExpression(unary.Operand, scope, depth + 1, int32Literals);
+                if (token.Text == "!")
+                {
+                    if (operand.Type != KernType.Boolean)
+                        throw Error(token, "Operator '!' requires a Boolean operand.");
+                    return new BoundLogicalNot(operand, span);
+                }
                 if (!IsNumeric(operand.Type))
                     throw Error(token, $"Operator '{token.Text}' requires a numeric operand.");
                 return token.Text == "-" ? new BoundNegation(operand, span) : operand;
             case BinarySyntax binary:
-                var left = BindExpression(binary.Left, scope, depth + 1, int32Literals);
-                var right = BindExpression(binary.Right, scope, depth + 1, int32Literals);
-                if (!IsNumeric(left.Type) || left.Type != right.Type)
-                    throw Error(token, $"Operator '{token.Text}' requires two numbers of the same type.");
-                var op = token.Text switch
-                {
-                    "+" => BoundBinaryOperator.Add,
-                    "-" => BoundBinaryOperator.Subtract,
-                    "*" => BoundBinaryOperator.Multiply,
-                    "/" => BoundBinaryOperator.Divide,
-                    "%" => BoundBinaryOperator.Remainder,
-                    _ => throw Error(token, $"Unsupported operator '{token.Text}'."),
-                };
-                return new BoundBinary(left, op, right, span);
+                return BindBinary(binary, scope, depth, int32Literals);
             default:
                 throw Error(token, "Unsupported expression.");
         }
+    }
+
+    private BoundExpression BindBinary(BinarySyntax binary, RoutineScope scope, int depth, bool int32Literals)
+    {
+        var token = binary.Token;
+        var span = BoundSpan.From(token);
+        var left = BindExpression(binary.Left, scope, depth + 1, int32Literals);
+        var right = BindExpression(binary.Right, scope, depth + 1, int32Literals);
+        var sameType = left.Type == right.Type;
+        var numeric = sameType && IsNumeric(left.Type);
+        var chars = sameType && left.Type.Primitive == PrimitiveTypeCode.Char;
+        var booleans = sameType && left.Type == KernType.Boolean;
+
+        switch (token.Text)
+        {
+            case "&&" or "||":
+                if (!booleans)
+                    throw Error(token, $"Operator '{token.Text}' requires two Boolean operands.");
+                return new BoundBinary(left, token.Text == "&&" ? BoundBinaryOperator.LogicalAnd : BoundBinaryOperator.LogicalOr,
+                    right, KernType.Boolean, span);
+            case "==" or "!=":
+                var equal = token.Text == "==";
+                if (sameType && left.Type.Primitive == PrimitiveTypeCode.String)
+                {
+                    var (method, result) = BindClrMethod(typeof(string), nameof(string.Equals),
+                        [PrimitiveTypeCode.String, PrimitiveTypeCode.String], token, instance: false);
+                    var call = new BoundClrCall(method, typeof(string), null, [left, right], result, span);
+                    return equal ? call : new BoundLogicalNot(call, span);
+                }
+                if (!numeric && !chars && !booleans)
+                    throw Error(token, $"Operator '{token.Text}' requires matching numeric, Char, Boolean, or String types.");
+                return new BoundBinary(left, equal ? BoundBinaryOperator.Equal : BoundBinaryOperator.NotEqual,
+                    right, KernType.Boolean, span);
+            case "<" or "<=" or ">" or ">=":
+                if (!numeric && !chars)
+                    throw Error(token, $"Operator '{token.Text}' requires matching numeric or Char types.");
+                var relation = token.Text switch
+                {
+                    "<" => BoundBinaryOperator.Less,
+                    "<=" => BoundBinaryOperator.LessOrEqual,
+                    ">" => BoundBinaryOperator.Greater,
+                    _ => BoundBinaryOperator.GreaterOrEqual,
+                };
+                return new BoundBinary(left, relation, right, KernType.Boolean, span);
+        }
+
+        if (!numeric)
+            throw Error(token, $"Operator '{token.Text}' requires two numbers of the same type.");
+        var arithmetic = token.Text switch
+        {
+            "+" => BoundBinaryOperator.Add,
+            "-" => BoundBinaryOperator.Subtract,
+            "*" => BoundBinaryOperator.Multiply,
+            "/" => BoundBinaryOperator.Divide,
+            "%" => BoundBinaryOperator.Remainder,
+            _ => throw Error(token, $"Unsupported operator '{token.Text}'."),
+        };
+        return new BoundBinary(left, arithmetic, right, left.Type, span);
     }
 
     private static bool IsNumeric(KernType type) =>
@@ -528,6 +579,7 @@ public sealed class KernBinder
         {
             "i64" => PrimitiveTypeCode.Int64,
             "f64" => PrimitiveTypeCode.Double,
+            "bool" => PrimitiveTypeCode.Boolean,
             "char" => PrimitiveTypeCode.Char,
             "string" => PrimitiveTypeCode.String,
             _ => ClrValueType(FindClrType(name.ToString())) ?? throw Error(name.First, $"Unknown or unsupported type '{name}'."),
@@ -595,6 +647,8 @@ public sealed class KernBinder
         var text = literal.Text;
         switch (literal.Kind)
         {
+            case TokenKind.Keyword when text is "true" or "false":
+                return new BoundInteger(text == "true" ? 1 : 0, KernType.Boolean, span);
             case TokenKind.LiteralString:
                 return new BoundString(DecodeString(text.AsSpan(1, text.Length - 2)), span);
             case TokenKind.LiteralChar:

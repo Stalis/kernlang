@@ -1,0 +1,28 @@
+fn main() {
+    var ok: bool = !false && 2 + 3 * 4 == 14 || false
+    print(ok)
+    print(!(true || false) && true)
+    print(3 > -1)
+    print(3 >= 3)
+    print('a' < 'b')
+    print(" Kern ".Trim() == "Kern")
+    print("Kern" == "kern")
+    print("Kern" != "kern")
+    print(true || false && false)
+
+    print(trace("left", false) && trace("skipped-and", true))
+    print(true || trace("skipped-or", false))
+    print(true && trace("and", true))
+    print(false || trace("or", true))
+
+    var nan = 0.0 / 0.0
+    print(nan <= 0.0)
+    print(nan >= 0.0)
+    print(nan != nan)
+    print(3 <= 3)
+}
+
+fn trace(label: string, value: Boolean): bool {
+    print(label)
+    return value
+}

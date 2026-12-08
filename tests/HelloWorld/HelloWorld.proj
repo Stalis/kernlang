@@ -40,6 +40,9 @@
     <TestCase Include="functions">
       <Expected>left;right;43;discarded;2A;42;42</Expected>
     </TestCase>
+    <TestCase Include="operators">
+      <Expected>True;False;True;True;True;True;False;True;True;left;False;True;and;True;or;True;False;False;True;True</Expected>
+    </TestCase>
     <RejectCase Include="invalid">
       <Source>this is not valid Kern source @?!</Source>
       <Expected>1:1: Expected 'fn', found 'this'.</Expected>
@@ -251,6 +254,22 @@
     <RejectCase Include="main-return-type">
       <Source>fn main(): Int32 { return 1 }</Source>
       <Expected>1:4: Entry point 'main' must have no parameters or return type.</Expected>
+    </RejectCase>
+    <RejectCase Include="nonboolean-not">
+      <Source>fn main() { print(!1) }</Source>
+      <Expected>1:19: Operator '!' requires a Boolean operand.</Expected>
+    </RejectCase>
+    <RejectCase Include="nonboolean-and">
+      <Source>fn main() { print(1 &amp;&amp; true) }</Source>
+      <Expected>1:21: Operator '&amp;&amp;' requires two Boolean operands.</Expected>
+    </RejectCase>
+    <RejectCase Include="mixed-equality">
+      <Source>fn main() { print(1 == true) }</Source>
+      <Expected>1:21: Operator '==' requires matching numeric, Char, Boolean, or String types.</Expected>
+    </RejectCase>
+    <RejectCase Include="string-order">
+      <Source>fn main() { print(&quot;a&quot; &lt; &quot;b&quot;) }</Source>
+      <Expected>1:23: Operator '&lt;' requires matching numeric or Char types.</Expected>
     </RejectCase>
   </ItemGroup>
   <Target Name="Test">

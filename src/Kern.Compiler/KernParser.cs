@@ -221,10 +221,10 @@ public sealed class KernParser(ITokenStream tokens) : Parser(tokens)
             throw Unexpected("an expression within the nesting limit");
 
         ExpressionSyntax left;
-        if (Peek() is { Kind: TokenKind.Operator, Text: "+" or "-" } unary)
+        if (Peek() is { Kind: TokenKind.Operator, Text: "+" or "-" or "!" } unary)
         {
             Read();
-            left = new UnarySyntax(unary, ParseExpression(3, depth + 1));
+            left = new UnarySyntax(unary, ParseExpression(7, depth + 1));
         }
         else if (TryRead(TokenKind.LeftParenthesis))
         {
@@ -241,7 +241,8 @@ public sealed class KernParser(ITokenStream tokens) : Parser(tokens)
             Read();
             left = ParseNamedExpression(identifier, depth);
         }
-        else if (Peek() is { Kind: TokenKind.LiteralNumber or TokenKind.LiteralString or TokenKind.LiteralChar } atom)
+        else if (Peek() is { } atom && (atom.Kind is TokenKind.LiteralNumber or TokenKind.LiteralString or TokenKind.LiteralChar ||
+            atom is { Kind: TokenKind.Keyword, Text: "true" or "false" }))
         {
             Read();
             left = new AtomSyntax(atom);
@@ -257,8 +258,12 @@ public sealed class KernParser(ITokenStream tokens) : Parser(tokens)
         {
             var precedence = op.Text switch
             {
-                "+" or "-" => 1,
-                "*" or "/" or "%" => 2,
+                "||" => 1,
+                "&&" => 2,
+                "==" or "!=" => 3,
+                "<" or "<=" or ">" or ">=" => 4,
+                "+" or "-" => 5,
+                "*" or "/" or "%" => 6,
                 _ => 0,
             };
             if (precedence < minimumPrecedence)

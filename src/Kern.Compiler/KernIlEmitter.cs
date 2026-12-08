@@ -67,7 +67,7 @@ public sealed class KernIlEmitter : IlEmitter
 
     private void EmitRoutine(BoundRoutine routine)
     {
-        var il = new InstructionEncoder(new BlobBuilder());
+        var il = new InstructionEncoder(new BlobBuilder(), new ControlFlowBuilder());
         var locals = new List<SlotType>(routine.Locals.Count);
         foreach (var variable in routine.Locals)
             locals.Add(ToSlot(variable.Type));
@@ -163,19 +163,12 @@ public sealed class KernIlEmitter : IlEmitter
                 var operandStack = EmitExpression(il, negation.Operand, locals);
                 il.OpCode(ILOpCode.Neg);
                 return operandStack;
+            case BoundLogicalNot logicalNot:
+                var booleanStack = EmitExpression(il, logicalNot.Operand, locals);
+                EmitLogicalNot(il);
+                return Math.Max(booleanStack, 2);
             case BoundBinary binary:
-                var leftStack = EmitExpression(il, binary.Left, locals);
-                var rightStack = EmitExpression(il, binary.Right, locals);
-                il.OpCode(binary.Operator switch
-                {
-                    BoundBinaryOperator.Add => ILOpCode.Add,
-                    BoundBinaryOperator.Subtract => ILOpCode.Sub,
-                    BoundBinaryOperator.Multiply => ILOpCode.Mul,
-                    BoundBinaryOperator.Divide => ILOpCode.Div,
-                    BoundBinaryOperator.Remainder => ILOpCode.Rem,
-                    _ => throw new InvalidOperationException("Unknown bound binary operator."),
-                });
-                return Math.Max(leftStack, 1 + rightStack);
+                return EmitBinary(il, binary, locals);
             case BoundNew creation:
                 var creationStack = EmitArguments(il, creation.Arguments, locals, 0);
                 il.OpCode(ILOpCode.Newobj);
@@ -193,6 +186,49 @@ public sealed class KernIlEmitter : IlEmitter
             default:
                 throw new InvalidOperationException("Unknown bound expression.");
         }
+    }
+
+    private int EmitBinary(InstructionEncoder il, BoundBinary binary, List<SlotType> locals)
+    {
+        var leftStack = EmitExpression(il, binary.Left, locals);
+        var op = binary.Operator;
+        if (op is BoundBinaryOperator.LogicalAnd or BoundBinaryOperator.LogicalOr)
+        {
+            var end = il.DefineLabel();
+            il.OpCode(ILOpCode.Dup);
+            il.Branch(op == BoundBinaryOperator.LogicalAnd ? ILOpCode.Brfalse : ILOpCode.Brtrue, end);
+            il.OpCode(ILOpCode.Pop);
+            var shortCircuitStack = EmitExpression(il, binary.Right, locals);
+            il.MarkLabel(end);
+            return Math.Max(2, Math.Max(leftStack, shortCircuitStack));
+        }
+
+        var rightStack = EmitExpression(il, binary.Right, locals);
+        var floating = binary.Left.Type.Primitive == PrimitiveTypeCode.Double;
+        il.OpCode(op switch
+        {
+            BoundBinaryOperator.Add => ILOpCode.Add,
+            BoundBinaryOperator.Subtract => ILOpCode.Sub,
+            BoundBinaryOperator.Multiply => ILOpCode.Mul,
+            BoundBinaryOperator.Divide => ILOpCode.Div,
+            BoundBinaryOperator.Remainder => ILOpCode.Rem,
+            BoundBinaryOperator.Equal or BoundBinaryOperator.NotEqual => ILOpCode.Ceq,
+            BoundBinaryOperator.Less => ILOpCode.Clt,
+            BoundBinaryOperator.Greater => ILOpCode.Cgt,
+            // Inverted floating-point comparisons must also reject unordered operands.
+            BoundBinaryOperator.LessOrEqual => floating ? ILOpCode.Cgt_un : ILOpCode.Cgt,
+            BoundBinaryOperator.GreaterOrEqual => floating ? ILOpCode.Clt_un : ILOpCode.Clt,
+            _ => throw new InvalidOperationException("Unknown bound binary operator."),
+        });
+        if (op is BoundBinaryOperator.NotEqual or BoundBinaryOperator.LessOrEqual or BoundBinaryOperator.GreaterOrEqual)
+            EmitLogicalNot(il);
+        return Math.Max(leftStack, 1 + rightStack);
+    }
+
+    private static void EmitLogicalNot(InstructionEncoder il)
+    {
+        il.LoadConstantI4(0);
+        il.OpCode(ILOpCode.Ceq);
     }
 
     private int EmitField(InstructionEncoder il, BoundFieldPlace field, List<SlotType> locals)
