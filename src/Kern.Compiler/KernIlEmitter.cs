@@ -7,7 +7,8 @@ namespace Kern.Compiler;
 public sealed class KernIlEmitter : IlEmitter
 {
     private readonly Dictionary<BoundRoutine, MethodDefinitionHandle> methods = new();
-    private readonly Dictionary<BoundClass, TypeDefinitionHandle> types = new();
+    private readonly Dictionary<BoundAggregate, TypeDefinitionHandle> types = new();
+    private readonly Dictionary<BoundEnum, TypeDefinitionHandle> enumTypes = new();
     private readonly Dictionary<BoundField, FieldDefinitionHandle> fields = new();
     private readonly Dictionary<MethodInfo, MemberReferenceHandle> methodReferences = new();
 
@@ -23,7 +24,7 @@ public sealed class KernIlEmitter : IlEmitter
             methods.Add(function, MetadataTokens.MethodDefinitionHandle(nextMethod++));
 
         // TypeDef and MethodDef rows follow declaration order, including forward references.
-        foreach (var type in program.Classes)
+        foreach (var type in program.Aggregates)
         {
             types.Add(type, GetNextTypeDefinition(types.Count));
             methods.Add(type.Constructor, MetadataTokens.MethodDefinitionHandle(nextMethod++));
@@ -31,15 +32,18 @@ public sealed class KernIlEmitter : IlEmitter
                 methods.Add(method, MetadataTokens.MethodDefinitionHandle(nextMethod++));
         }
 
+        foreach (var type in program.Enums)
+            enumTypes.Add(type, GetNextTypeDefinition(types.Count + enumTypes.Count));
+
         var firstField = 1;
-        foreach (var type in program.Classes)
+        foreach (var type in program.Aggregates)
         {
             var baseType = type.BaseClass is { } parent ? types[parent] : default;
-            DefineClass(type.Name, methods[type.Constructor], MetadataTokens.FieldDefinitionHandle(firstField), baseType);
+            DefineAggregate(type.Name, methods[type.Constructor], MetadataTokens.FieldDefinitionHandle(firstField), baseType, type.IsStruct);
             firstField += type.Fields.Count;
         }
 
-        foreach (var type in program.Classes)
+        foreach (var type in program.Aggregates)
         {
             foreach (var field in type.Fields)
             {
@@ -53,9 +57,16 @@ public sealed class KernIlEmitter : IlEmitter
             }
         }
 
+        foreach (var type in program.Enums)
+        {
+            DefineEnum(type.Name, enumTypes[type], MetadataTokens.MethodDefinitionHandle(nextMethod),
+                MetadataTokens.FieldDefinitionHandle(firstField), type.Members);
+            firstField += 1 + type.Members.Count;
+        }
+
         foreach (var function in program.Functions)
             EmitRoutine(function);
-        foreach (var type in program.Classes)
+        foreach (var type in program.Aggregates)
         {
             EmitRoutine(type.Constructor);
             foreach (var method in type.Methods)
@@ -83,9 +94,18 @@ public sealed class KernIlEmitter : IlEmitter
         if (routine.IsConstructor)
         {
             il.LoadArgument(0);
-            maxStack = EmitArguments(il, routine.BaseArguments, locals, 1);
-            var parent = routine.Owner!.BaseClass;
-            CallBaseConstructor(il, parent is null ? default : methods[parent.Constructor]);
+            if (routine.Owner is { IsStruct: true } valueType)
+            {
+                il.OpCode(ILOpCode.Initobj);
+                il.Token(types[valueType]);
+                maxStack = 1;
+            }
+            else
+            {
+                maxStack = EmitArguments(il, routine.BaseArguments, locals, 1);
+                var parent = routine.Owner!.BaseClass;
+                CallBaseConstructor(il, parent is null ? default : methods[parent.Constructor]);
+            }
         }
 
         var result = routine.Result.IsVoid ? (SlotType?)null : ToSlot(routine.Result);
@@ -186,7 +206,9 @@ public sealed class KernIlEmitter : IlEmitter
                 il.StoreLocal(variable.Variable.Ordinal);
                 return valueStack;
             case BoundAssignment { Target: BoundFieldPlace field } assignment:
-                var receiverStack = EmitExpression(il, field.Receiver, locals);
+                var receiverStack = field.Receiver.Type.Aggregate is { IsStruct: true }
+                    ? EmitStructReceiver(il, field.Receiver, locals)
+                    : EmitExpression(il, field.Receiver, locals);
                 var fieldStack = EmitExpression(il, assignment.Value, locals);
                 il.OpCode(ILOpCode.Stfld);
                 il.Token(fields[field.Field]);
@@ -276,8 +298,13 @@ public sealed class KernIlEmitter : IlEmitter
                 return 1;
             case BoundFieldPlace field:
                 return EmitField(il, field, locals);
-            case BoundSelf:
+            case BoundSelf self:
                 il.LoadArgument(0);
+                if (self.Type.Aggregate is { IsStruct: true } valueType)
+                {
+                    il.OpCode(ILOpCode.Ldobj);
+                    il.Token(types[valueType]);
+                }
                 return 1;
             case BoundInteger integer:
                 if (integer.Type.Primitive == PrimitiveTypeCode.Int64)
@@ -304,11 +331,14 @@ public sealed class KernIlEmitter : IlEmitter
             case BoundNew creation:
                 var creationStack = EmitArguments(il, creation.Arguments, locals, 0);
                 il.OpCode(ILOpCode.Newobj);
-                il.Token(methods[creation.Class.Constructor]);
+                il.Token(methods[creation.Aggregate.Constructor]);
                 return Math.Max(1, creationStack);
             case BoundCall call:
-                var callStack = EmitCallInputs(il, call.Receiver, call.Arguments, locals);
-                if (call.Receiver is null)
+                var structCall = call.Method.Owner is { IsStruct: true };
+                var callStack = call.Receiver is { } receiver && structCall
+                    ? Math.Max(EmitStructReceiver(il, receiver, locals), EmitArguments(il, call.Arguments, locals, 1))
+                    : EmitCallInputs(il, call.Receiver, call.Arguments, locals);
+                if (call.Receiver is null || structCall)
                     il.Call(methods[call.Method]);
                 else
                     CallVirtual(il, methods[call.Method]);
@@ -363,24 +393,49 @@ public sealed class KernIlEmitter : IlEmitter
         il.OpCode(ILOpCode.Ceq);
     }
 
-    private int EmitField(InstructionEncoder il, BoundFieldPlace field, List<SlotType> locals)
+    private int EmitStructReceiver(InstructionEncoder il, BoundExpression receiver, List<SlotType> locals)
+    {
+        if (BoundPlace.IsWritableStruct(receiver))
+        {
+            switch (receiver)
+            {
+                case BoundSelf:
+                    il.LoadArgument(0);
+                    return 1;
+                case BoundVariablePlace variable:
+                    LoadVariable(il, variable.Variable, address: true);
+                    return 1;
+                case BoundFieldPlace field:
+                    return EmitField(il, field, locals, address: true);
+            }
+        }
+
+        var stack = EmitExpression(il, receiver, locals);
+        SpillAddress(il, receiver.Type, locals);
+        return stack;
+    }
+
+    private int EmitField(InstructionEncoder il, BoundFieldPlace field, List<SlotType> locals, bool address = false)
     {
         // Dotted field paths were bound iteratively and may be deeper than the expression nesting limit.
         List<BoundField>? suffix = null;
-        while (field.Receiver is BoundFieldPlace parent)
+        while (field.Receiver is BoundFieldPlace parent && (!address || parent.Type.Aggregate is { IsStruct: true }))
         {
             (suffix ??= []).Add(field.Field);
             field = parent;
         }
 
-        var stack = EmitExpression(il, field.Receiver, locals);
-        il.OpCode(ILOpCode.Ldfld);
+        var stack = address && field.Receiver.Type.Aggregate is { IsStruct: true }
+            ? EmitStructReceiver(il, field.Receiver, locals)
+            : EmitExpression(il, field.Receiver, locals);
+        var opcode = address ? ILOpCode.Ldflda : ILOpCode.Ldfld;
+        il.OpCode(opcode);
         il.Token(fields[field.Field]);
         if (suffix is not null)
         {
             for (var i = suffix.Count - 1; i >= 0; i--)
             {
-                il.OpCode(ILOpCode.Ldfld);
+                il.OpCode(opcode);
                 il.Token(fields[suffix[i]]);
             }
         }
@@ -424,14 +479,17 @@ public sealed class KernIlEmitter : IlEmitter
         {
             stack = EmitExpression(il, receiver, locals);
             if (byAddress)
-            {
-                var slot = locals.Count;
-                locals.Add(ToSlot(receiver.Type));
-                il.StoreLocal(slot);
-                il.LoadLocalAddress(slot);
-            }
+                SpillAddress(il, receiver.Type, locals);
         }
         return Math.Max(stack, EmitArguments(il, arguments, locals, 1));
+    }
+
+    private void SpillAddress(InstructionEncoder il, KernType type, List<SlotType> locals)
+    {
+        var slot = locals.Count;
+        locals.Add(ToSlot(type));
+        il.StoreLocal(slot);
+        il.LoadLocalAddress(slot);
     }
 
     private int EmitArguments(InstructionEncoder il, IReadOnlyList<BoundExpression> arguments, List<SlotType> locals, int stackBase)
@@ -457,5 +515,8 @@ public sealed class KernIlEmitter : IlEmitter
             il.LoadLocal(variable.Ordinal);
     }
 
-    private SlotType ToSlot(KernType type) => new(type.Primitive, type.Class is { } declared ? types[declared] : default);
+    private SlotType ToSlot(KernType type) => type.Aggregate is { } aggregate
+        ? new SlotType(default, types[aggregate], aggregate.IsStruct)
+        : type.Enum is { } enumType ? new SlotType(default, enumTypes[enumType], IsValueType: true)
+        : new SlotType(type.Primitive, default);
 }

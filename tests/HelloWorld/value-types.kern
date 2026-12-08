@@ -1,0 +1,50 @@
+struct Wrapper {
+    public point: Point
+    public state: State
+}
+
+class Holder {
+    public wrapper: Wrapper
+}
+
+struct Point {
+    public x: i64
+    init(value: i64) { self.x = value }
+    public fn bump(delta: i64): i64 {
+        self.x = self.x + delta
+        return self.x
+    }
+    public fn copy(): Point { return self }
+}
+
+enum State { Initial, Started = 10, Ready, ReadyAlias = 11, Failed = -1 }
+
+fn main() {
+    var original = new Point(3)
+    var copy = original
+    copy.x = 9
+    print(original.x)
+    print(copy.bump(2))
+    print(copy.x)
+    print(change(copy))
+    print(copy.x)
+    print(original.copy().bump(20))
+    print(original.x)
+
+    var holder = new Holder()
+    print(holder.wrapper.point.x)
+    holder.wrapper.point.x = 30
+    print(holder.wrapper.point.bump(2))
+    print(holder.wrapper.point.x)
+    var wrapped = holder.wrapper
+    wrapped.point.x = 51
+    print(holder.wrapper.point.x)
+    print(wrapped.point.x)
+    print(holder.wrapper.state == State.Initial)
+    holder.wrapper.state = getState(State.Ready)
+    print(holder.wrapper.state == State.ReadyAlias)
+    print(holder.wrapper.state != State.Failed)
+}
+
+fn change(point: Point): i64 { return point.bump(1) }
+fn getState(state: State): State { return state }

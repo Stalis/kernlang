@@ -8,7 +8,8 @@ namespace Kern.Compiler;
 public sealed class KernBinder
 {
     private readonly Dictionary<string, BoundRoutine> functions = new(StringComparer.Ordinal);
-    private readonly Dictionary<string, ClassScope> classes = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, AggregateScope> aggregates = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, BoundEnum> enums = new(StringComparer.Ordinal);
     private readonly Dictionary<PrimitiveTypeCode, MethodInfo> printMethods = new();
 
     private KernBinder() { }
@@ -17,15 +18,20 @@ public sealed class KernBinder
 
     private BoundProgram BindProgram(CompilationUnitSyntax syntax)
     {
-        var declaredClasses = new BoundClass[syntax.Classes.Count];
-        for (var i = 0; i < declaredClasses.Length; i++)
+        var declaredAggregates = new BoundAggregate[syntax.Aggregates.Count];
+        for (var i = 0; i < declaredAggregates.Length; i++)
         {
-            var name = syntax.Classes[i].Name;
-            var type = new BoundClass(name.Text, BoundSpan.From(name));
-            if (!classes.TryAdd(name.Text, new ClassScope(type)))
-                throw Error(name, $"Duplicate class '{name.Text}'.");
-            declaredClasses[i] = type;
+            var declaration = syntax.Aggregates[i];
+            var name = declaration.Name;
+            var type = new BoundAggregate(name.Text, BoundSpan.From(name), declaration.IsStruct);
+            if (!aggregates.TryAdd(name.Text, new AggregateScope(type)))
+                throw Error(name, $"Duplicate {(type.IsStruct ? "struct" : "class")} '{name.Text}'.");
+            declaredAggregates[i] = type;
         }
+
+        var declaredEnums = new BoundEnum[syntax.Enums.Count];
+        for (var i = 0; i < declaredEnums.Length; i++)
+            declaredEnums[i] = BindEnum(syntax.Enums[i]);
 
         var declaredFunctions = new BoundRoutine[syntax.Functions.Count];
         for (var i = 0; i < declaredFunctions.Length; i++)
@@ -47,37 +53,73 @@ public sealed class KernBinder
         if (!functions.TryGetValue("main", out var entryPoint))
             throw new CompilationException("Expected an entry point 'fn main()'.");
 
-        foreach (var declaration in syntax.Classes)
+        foreach (var declaration in syntax.Aggregates)
         {
             if (declaration.BaseName is not { } name)
                 continue;
-            if (!classes.TryGetValue(name.Text, out var baseClass))
+            if (declaration.IsStruct)
+                throw Error(name, "A struct cannot inherit another type.");
+            if (!aggregates.TryGetValue(name.Text, out var baseClass) || baseClass.Type.IsStruct)
                 throw Error(name, $"Unknown base class '{name.Text}'.");
-            classes[declaration.Name.Text].Type.BaseClass = baseClass.Type;
+            aggregates[declaration.Name.Text].Type.BaseClass = baseClass.Type;
         }
 
-        ValidateInheritance(syntax.Classes);
-        for (var i = 0; i < declaredClasses.Length; i++)
-            BindMembers(syntax.Classes[i]);
+        ValidateInheritance(declaredAggregates);
+        foreach (var aggregate in syntax.Aggregates)
+            BindMembers(aggregate);
+        ValidateStructLayouts(declaredAggregates);
 
         for (var i = 0; i < declaredFunctions.Length; i++)
             BindBody(declaredFunctions[i], syntax.Functions[i].Body);
 
-        for (var i = 0; i < declaredClasses.Length; i++)
+        for (var i = 0; i < declaredAggregates.Length; i++)
         {
-            var declaration = syntax.Classes[i];
-            var type = declaredClasses[i];
+            var declaration = syntax.Aggregates[i];
+            var type = declaredAggregates[i];
             BindBody(type.Constructor, declaration.Constructor?.Body ?? [], declaration.Constructor?.BaseInitializer);
             for (var j = 0; j < type.Methods.Count; j++)
                 BindBody(type.Methods[j], declaration.Methods[j].Body);
         }
 
-        return new BoundProgram(entryPoint, declaredFunctions, declaredClasses);
+        return new BoundProgram(entryPoint, declaredFunctions, declaredAggregates, declaredEnums);
     }
 
-    private void BindMembers(ClassSyntax declaration)
+    private BoundEnum BindEnum(EnumSyntax declaration)
     {
-        var scope = classes[declaration.Name.Text];
+        var name = declaration.Name;
+        if (aggregates.ContainsKey(name.Text) || enums.ContainsKey(name.Text))
+            throw Error(name, $"Duplicate type '{name.Text}'.");
+
+        var members = new Dictionary<string, int>(declaration.Members.Count, StringComparer.Ordinal);
+        long next = 0;
+        foreach (var member in declaration.Members)
+        {
+            var memberName = member.Name.Text;
+            if (memberName == "value__")
+                throw Error(member.Name, "'value__' is reserved for the enum storage field.");
+
+            var value = next;
+            if (member.Value is { } literal)
+            {
+                if (!long.TryParse(literal.Text, NumberStyles.None, CultureInfo.InvariantCulture, out value))
+                    throw Error(literal, "Expected an Int32 enum value.");
+                if (member.Negative)
+                    value = -value;
+            }
+            if (value is < int.MinValue or > int.MaxValue)
+                throw Error(member.Value ?? member.Name, "Enum value is out of range for Int32.");
+            if (!members.TryAdd(memberName, (int)value))
+                throw Error(member.Name, $"Duplicate enum member '{name.Text}.{memberName}'.");
+            next = value + 1;
+        }
+        var type = new BoundEnum(name.Text, members);
+        enums.Add(type.Name, type);
+        return type;
+    }
+
+    private void BindMembers(AggregateSyntax declaration)
+    {
+        var scope = aggregates[declaration.Name.Text];
         var type = scope.Type;
         type.Constructor = new BoundRoutine(".ctor", type, BindParameters(declaration.Constructor?.Parameters ?? [], firstArgument: 1),
             KernType.Void, MemberVisibility.Public, type.Span);
@@ -86,6 +128,8 @@ public sealed class KernBinder
         for (var i = 0; i < fields.Length; i++)
         {
             var field = declaration.Fields[i];
+            if (type.IsStruct && field.Visibility == MemberVisibility.Protected)
+                throw Error(field.Name, "A struct field cannot be protected.");
             var name = field.Name.Text;
             if (scope.Fields.ContainsKey(name))
                 throw Error(field.Name, $"Duplicate field '{type.Name}.{name}'.");
@@ -99,6 +143,8 @@ public sealed class KernBinder
         for (var i = 0; i < methods.Length; i++)
         {
             var method = declaration.Methods[i];
+            if (type.IsStruct && method.Visibility == MemberVisibility.Protected)
+                throw Error(method.Name, "A struct method cannot be protected.");
             var name = method.Name.Text;
             if (scope.Methods.ContainsKey(name))
                 throw Error(method.Name, $"Duplicate method '{type.Name}.{name}'.");
@@ -128,24 +174,54 @@ public sealed class KernBinder
         return result;
     }
 
-    private void ValidateInheritance(IReadOnlyList<ClassSyntax> declarations)
+    private static void ValidateInheritance(IReadOnlyList<BoundAggregate> declarations)
     {
-        if (declarations.Count == 0)
-            return;
-
-        var complete = new Dictionary<BoundClass, bool>();
-        foreach (var declaration in declarations)
+        var complete = new Dictionary<BoundAggregate, bool>();
+        foreach (var root in declarations)
         {
-            var root = classes[declaration.Name.Text].Type;
-            BoundClass? type = root;
+            if (root.IsStruct)
+                continue;
+            BoundAggregate? type = root;
             while (type is not null && complete.TryAdd(type, false))
                 type = type.BaseClass;
 
             if (type is not null && !complete[type])
-                throw Error(declaration.Name, $"Inheritance cycle involving '{type.Name}'.");
+                throw Error(root.Span, $"Inheritance cycle involving '{type.Name}'.");
 
             for (type = root; type is not null && !complete[type]; type = type.BaseClass)
                 complete[type] = true;
+        }
+    }
+
+    private static void ValidateStructLayouts(IReadOnlyList<BoundAggregate> declarations)
+    {
+        var complete = new Dictionary<BoundAggregate, bool>();
+        var path = new Stack<(BoundAggregate Type, int NextField)>();
+        foreach (var root in declarations)
+        {
+            if (!root.IsStruct || !complete.TryAdd(root, false))
+                continue;
+            path.Push((root, 0));
+            while (path.TryPop(out var frame))
+            {
+                var (type, index) = frame;
+                for (; index < type.Fields.Count; index++)
+                {
+                    var field = type.Fields[index];
+                    if (field.Type.Aggregate is not { IsStruct: true } nested)
+                        continue;
+                    if (complete.TryAdd(nested, false))
+                    {
+                        path.Push((type, index + 1));
+                        path.Push((nested, 0));
+                        break;
+                    }
+                    if (!complete[nested])
+                        throw Error(field.Span, $"Field '{type.Name}.{field.Name}' creates a recursive struct layout.");
+                }
+                if (index == type.Fields.Count)
+                    complete[type] = true;
+            }
         }
     }
 
@@ -321,6 +397,10 @@ public sealed class KernBinder
             throw Error(assignment.Target.Token, "Expected a variable or field as assignment target.");
         }
 
+        if (target is BoundFieldPlace { Receiver: var structReceiver } && structReceiver.Type.Aggregate is { IsStruct: true } &&
+            !BoundPlace.IsWritableStruct(structReceiver))
+            throw Error(site, "Cannot assign a field of a temporary or read-only struct.");
+
         var value = BindExpression(assignment.Value, scope, int32Literals: target.Type.Primitive == PrimitiveTypeCode.Int32);
         RequireType(site, target.Type, value.Type, target is BoundFieldPlace ? "Field" : "Variable");
         return new BoundAssignment(target, value, target.Span);
@@ -329,6 +409,7 @@ public sealed class KernBinder
     private BoundExpression BindName(QualifiedName name, RoutineScope scope, int fieldCount)
     {
         BoundExpression value;
+        var start = 0;
         var span = BoundSpan.From(name.First);
         if (name.First.Text == "self")
         {
@@ -339,28 +420,40 @@ public sealed class KernBinder
         }
         else
         {
-            value = new BoundVariablePlace(FindVariable(name.First, scope), span);
+            var variable = scope.Names.Find(name.First.Text);
+            if (variable is null && fieldCount > 0 && enums.TryGetValue(name.First.Text, out var type))
+            {
+                var member = name.Suffix[0];
+                if (!type.Members.TryGetValue(member.Text, out var constant))
+                    throw Error(member, $"Enum '{type.Name}' has no member '{member.Text}'.");
+                value = new BoundInteger(constant, new KernType(default, Enum: type), BoundSpan.From(member));
+                start = 1;
+            }
+            else
+            {
+                value = new BoundVariablePlace(variable ?? throw Error(name.First, $"Unknown variable '{name.First.Text}'."), span);
+            }
         }
 
-        for (var i = 0; i < fieldCount; i++)
+        for (var i = start; i < fieldCount; i++)
             value = BindField(value, name.Suffix[i], scope.Routine.Owner);
         return value;
     }
 
-    private BoundFieldPlace BindField(BoundExpression receiver, Token name, BoundClass? owner)
+    private BoundFieldPlace BindField(BoundExpression receiver, Token name, BoundAggregate? owner)
     {
-        for (var type = receiver.Type.Class; type is not null; type = type.BaseClass)
+        for (var type = receiver.Type.Aggregate; type is not null; type = type.BaseClass)
         {
-            if (!classes[type.Name].Fields.TryGetValue(name.Text, out var field))
+            if (!aggregates[type.Name].Fields.TryGetValue(name.Text, out var field))
                 continue;
-            CheckAccess(name, "Field", field.Visibility, type, receiver.Type.Class, owner);
+            CheckAccess(name, "Field", field.Visibility, type, receiver.Type.Aggregate, owner);
             return new BoundFieldPlace(receiver, field, BoundSpan.From(name));
         }
         throw Error(name, $"Type '{receiver.Type}' has no field '{name.Text}'.");
     }
 
-    private static void CheckAccess(Token name, string member, MemberVisibility visibility, BoundClass declaring,
-        BoundClass? receiver, BoundClass? owner)
+    private static void CheckAccess(Token name, string member, MemberVisibility visibility, BoundAggregate declaring,
+        BoundAggregate? receiver, BoundAggregate? owner)
     {
         if (visibility == MemberVisibility.Private && declaring != owner)
             throw Error(name, $"{member} '{declaring.Name}.{name.Text}' is private.");
@@ -379,7 +472,7 @@ public sealed class KernBinder
         if (call is NewSyntax creation)
         {
             var className = creation.ClassName;
-            if (className.IsQualified || !classes.TryGetValue(className.First.Text, out var type))
+            if (className.IsQualified || !aggregates.TryGetValue(className.First.Text, out var type))
                 throw Error(creation.Token, $"Unknown Kern class '{className}'.");
             return new BoundNew(type.Type, BindKernArguments(type.Type.Constructor, call.Arguments, span, scope, depth), span);
         }
@@ -420,14 +513,17 @@ public sealed class KernBinder
 
     private BoundExpression BindInstanceCall(InvocationSyntax call, Token name, BoundExpression receiver, RoutineScope scope, int depth)
     {
-        for (var type = receiver.Type.Class; type is not null; type = type.BaseClass)
+        for (var type = receiver.Type.Aggregate; type is not null; type = type.BaseClass)
         {
-            if (!classes[type.Name].Methods.TryGetValue(name.Text, out var method))
+            if (!aggregates[type.Name].Methods.TryGetValue(name.Text, out var method))
                 continue;
-            CheckAccess(name, "Method", method.Visibility, type, receiver.Type.Class, scope.Routine.Owner);
+            CheckAccess(name, "Method", method.Visibility, type, receiver.Type.Aggregate, scope.Routine.Owner);
             var span = BoundSpan.From(name);
             return new BoundCall(method, receiver, BindKernArguments(method, call.Arguments, span, scope, depth), span);
         }
+
+        if (receiver.Type.Aggregate is { IsStruct: true } || receiver.Type.Enum is not null)
+            throw Error(name, $"Type '{receiver.Type}' has no method '{name.Text}'.");
 
         return BindClrCall(call, name.Text, ClrReceiverType(receiver.Type), receiver, scope, depth);
     }
@@ -586,8 +682,8 @@ public sealed class KernBinder
                     var call = new BoundClrCall(method, typeof(string), null, [left, right], result, span);
                     return equal ? call : new BoundLogicalNot(call, span);
                 }
-                if (!numeric && !chars && !booleans)
-                    throw Error(token, $"Operator '{token.Text}' requires matching numeric, Char, Boolean, or String types.");
+                if (!numeric && !chars && !booleans && !(sameType && left.Type.Enum is not null))
+                    throw Error(token, $"Operator '{token.Text}' requires matching numeric, Char, Boolean, String, or enum types.");
                 return new BoundBinary(left, equal ? BoundBinaryOperator.Equal : BoundBinaryOperator.NotEqual,
                     right, KernType.Boolean, span);
             case "<" or "<=" or ">" or ">=":
@@ -621,15 +717,18 @@ public sealed class KernBinder
         type.Primitive is PrimitiveTypeCode.Int32 or PrimitiveTypeCode.Int64 or PrimitiveTypeCode.Double;
 
     private static PrimitiveTypeCode ClrArgument(KernType value, Token site) =>
-        value.Class is null ? value.Primitive : throw Error(site, $"Kern class '{value}' cannot be passed as a .NET argument.");
+        value.Aggregate is null && value.Enum is null ? value.Primitive
+            : throw Error(site, $"Kern type '{value}' cannot be passed as a .NET argument.");
 
     private static BoundVariable FindVariable(Token name, RoutineScope scope) =>
         scope.Names.Find(name.Text) ?? throw Error(name, $"Unknown variable '{name.Text}'.");
 
     private KernType ResolveType(QualifiedName name)
     {
-        if (!name.IsQualified && classes.TryGetValue(name.First.Text, out var type))
+        if (!name.IsQualified && aggregates.TryGetValue(name.First.Text, out var type))
             return new KernType(default, type.Type);
+        if (!name.IsQualified && enums.TryGetValue(name.First.Text, out var enumType))
+            return new KernType(default, Enum: enumType);
 
         return new KernType((name.IsQualified ? null : name.First.Text) switch
         {
@@ -668,7 +767,7 @@ public sealed class KernBinder
         };
     }
 
-    private static Type ClrReceiverType(KernType type) => type.Class is not null ? typeof(object) : type.Primitive switch
+    private static Type ClrReceiverType(KernType type) => type.Aggregate is not null ? typeof(object) : type.Primitive switch
     {
         PrimitiveTypeCode.Boolean => typeof(bool),
         PrimitiveTypeCode.Char => typeof(char),
@@ -686,9 +785,9 @@ public sealed class KernBinder
     }
 
     private static bool IsAssignable(KernType expected, KernType actual) =>
-        expected == actual || (expected.Class is { } target && IsSameOrDerived(actual.Class, target));
+        expected == actual || (expected.Aggregate is { IsStruct: false } target && IsSameOrDerived(actual.Aggregate, target));
 
-    private static bool IsSameOrDerived(BoundClass? type, BoundClass target)
+    private static bool IsSameOrDerived(BoundAggregate? type, BoundAggregate target)
     {
         for (; type is not null; type = type.BaseClass)
         {
@@ -749,9 +848,9 @@ public sealed class KernBinder
     private static CompilationException Error(BoundSpan span, string message) =>
         new($"{span.Start.Line}:{span.Start.Column}: {message}");
 
-    private sealed class ClassScope(BoundClass type)
+    private sealed class AggregateScope(BoundAggregate type)
     {
-        public BoundClass Type { get; } = type;
+        public BoundAggregate Type { get; } = type;
         public Dictionary<string, BoundField> Fields { get; } = new(StringComparer.Ordinal);
         public Dictionary<string, BoundRoutine> Methods { get; } = new(StringComparer.Ordinal);
     }

@@ -68,9 +68,9 @@ Equal("Hash", hash.Method.Text);
 Equal("Number.Parse", ((CallSyntax)hash.Receiver).Callee.ToString());
 
 var classes = Parse("fn main() { var item: Item = new Item() new Empty() } class Item { init() { print(\"built\") } } class Empty {}");
-var ctor = ((CallStatementSyntax)classes.Classes[0].Constructor!.Body.Single()).Call;
+var ctor = ((CallStatementSyntax)classes.Aggregates[0].Constructor!.Body.Single()).Call;
 Equal("\"built\"", ctor.Arguments.Single().Token.Text);
-Equal<ConstructorSyntax?>(null, classes.Classes[1].Constructor);
+Equal<ConstructorSyntax?>(null, classes.Aggregates[1].Constructor);
 var creation = (NewSyntax)((VariableSyntax)classes.Functions.Single().Body[0]).Initializer;
 Equal("Item", creation.ClassName.First.Text);
 Equal(0, creation.Arguments.Count);
@@ -85,12 +85,12 @@ var fieldClass = Parse("""
     class Child: Item {}
     fn main() { print(new Item().name) }
     """);
-var item = fieldClass.Classes[0];
+var item = fieldClass.Aggregates[0];
 Equal("System.String", item.Fields[0].Type.ToString());
 Equal(MemberVisibility.Public, item.Fields[0].Visibility);
 Equal(MemberVisibility.Private, item.Fields[1].Visibility);
 Equal(MemberVisibility.Protected, item.Fields[2].Visibility);
-Equal("Item", fieldClass.Classes[1].BaseName?.Text);
+Equal("Item", fieldClass.Aggregates[1].BaseName?.Text);
 var target = (NameSyntax)((AssignmentSyntax)item.Constructor!.Body.Single()).Target;
 Equal("self.count", target.Name.ToString());
 var fieldPrint = ((CallStatementSyntax)fieldClass.Functions.Single().Body.Single()).Call;
@@ -99,13 +99,13 @@ Equal("name", fieldAccess.Field.Text);
 Equal("Item", ((NewSyntax)fieldAccess.Receiver).ClassName.ToString());
 
 var parameterized = Parse("class Child: Parent { init(name: String, count: Int32): base(count + 1) {} }");
-var initializer = parameterized.Classes.Single().Constructor!;
+var initializer = parameterized.Aggregates.Single().Constructor!;
 Equal("name", initializer.Parameters[0].Name.Text);
 Equal("Int32", initializer.Parameters[1].Type.ToString());
 Equal("+", ((BinarySyntax)initializer.BaseInitializer!.Arguments.Single()).Token.Text);
 
 var methodClass = Parse("class Item { protected fn copy(other: Item): Item { return other } fn reset() { return } }")
-    .Classes.Single();
+    .Aggregates.Single();
 var copy = methodClass.Methods[0];
 Equal("copy", copy.Name.Text);
 Equal(MemberVisibility.Protected, copy.Visibility);
@@ -140,8 +140,8 @@ var bound = KernBinder.Bind(Parse("""
     """));
 var boundDeclaration = (BoundDeclaration)bound.EntryPoint.Body[0];
 var read = (BoundCall)boundDeclaration.Value;
-Equal(bound.Classes.Single().Methods.Single(), read.Method);
-Equal(bound.Classes.Single(), ((BoundNew)read.Receiver!).Class);
+Equal(bound.Aggregates.Single().Methods.Single(), read.Method);
+Equal(bound.Aggregates.Single(), ((BoundNew)read.Receiver!).Aggregate);
 var sumArgument = (BoundBinary)read.Arguments.Single();
 Equal(System.Reflection.Metadata.PrimitiveTypeCode.Int32, sumArgument.Type.Primitive);
 Equal(BoundBinaryOperator.Add, sumArgument.Operator);
@@ -181,6 +181,25 @@ finally
     Console.SetOut(output);
 }
 Console.WriteLine("Defer unwind check passed.");
+
+var valueTypes = KernBinder.Bind(Parse("""
+    struct Packet { public tag: Tag }
+    enum Tag { Zero, Minimum = -2147483648, Next, Alias = -2147483647, Maximum = 2147483647 }
+    fn main() {}
+    """));
+var valueTypesImage = KernIlEmitter.Emit(valueTypes, "ValueTypesTest");
+var valueTypesAssembly = System.Reflection.Assembly.Load(valueTypesImage.ToArray());
+var packetType = valueTypesAssembly.GetType("Packet", throwOnError: true)!;
+var tagType = valueTypesAssembly.GetType("Tag", throwOnError: true)!;
+Equal(typeof(ValueType), packetType.BaseType);
+Equal(typeof(int), Enum.GetUnderlyingType(tagType));
+Equal(tagType, packetType.GetField("tag")!.FieldType);
+Equal(0, tagType.GetField("Zero")!.GetRawConstantValue());
+Equal(int.MinValue, tagType.GetField("Minimum")!.GetRawConstantValue());
+Equal(int.MinValue + 1, tagType.GetField("Next")!.GetRawConstantValue());
+Equal(int.MinValue + 1, tagType.GetField("Alias")!.GetRawConstantValue());
+Equal(int.MaxValue, tagType.GetField("Maximum")!.GetRawConstantValue());
+Console.WriteLine("CLR value type metadata checks passed.");
 
 static CompilationUnitSyntax Parse(string source)
 {

@@ -33,10 +33,27 @@ public abstract class IlEmitter
     protected TypeDefinitionHandle GetNextTypeDefinition(int offset) =>
         MetadataTokens.TypeDefinitionHandle(metadata.GetRowCount(TableIndex.TypeDef) + offset + 1);
 
-    protected void DefineClass(string name, MethodDefinitionHandle firstMethod, FieldDefinitionHandle firstField,
-        TypeDefinitionHandle baseType) =>
-        metadata.AddTypeDefinition(TypeAttributes.Public, default, metadata.GetOrAddString(name),
-            baseType.IsNil ? ReferenceType(typeof(object)) : (EntityHandle)baseType, firstField, firstMethod);
+    protected void DefineAggregate(string name, MethodDefinitionHandle firstMethod, FieldDefinitionHandle firstField,
+        TypeDefinitionHandle baseType, bool isStruct) =>
+        metadata.AddTypeDefinition(isStruct ? TypeAttributes.Public | TypeAttributes.Sealed | TypeAttributes.SequentialLayout : TypeAttributes.Public,
+            default, metadata.GetOrAddString(name),
+            baseType.IsNil ? ReferenceType(isStruct ? typeof(ValueType) : typeof(object)) : (EntityHandle)baseType, firstField, firstMethod);
+
+    protected void DefineEnum(string name, TypeDefinitionHandle definition, MethodDefinitionHandle firstMethod,
+        FieldDefinitionHandle firstField, IReadOnlyDictionary<string, int> members)
+    {
+        metadata.AddTypeDefinition(TypeAttributes.Public | TypeAttributes.Sealed, default, metadata.GetOrAddString(name),
+            ReferenceType(typeof(Enum)), firstField, firstMethod);
+        DefineField("value__", new SlotType(PrimitiveTypeCode.Int32, default),
+            FieldAttributes.Public | FieldAttributes.SpecialName | FieldAttributes.RTSpecialName);
+        var enumSlot = new SlotType(default, definition, IsValueType: true);
+        foreach (var (member, value) in members)
+        {
+            var field = DefineField(member, enumSlot,
+                FieldAttributes.Public | FieldAttributes.Static | FieldAttributes.Literal | FieldAttributes.HasDefault);
+            metadata.AddConstant(field, value);
+        }
+    }
 
     protected FieldDefinitionHandle DefineField(string name, SlotType type, FieldAttributes access)
     {
@@ -96,7 +113,7 @@ public abstract class IlEmitter
 
     protected void LoadString(InstructionEncoder il, string value) => il.LoadString(metadata.GetOrAddUserString(value));
 
-    protected readonly record struct SlotType(PrimitiveTypeCode Primitive, TypeDefinitionHandle Definition);
+    protected readonly record struct SlotType(PrimitiveTypeCode Primitive, TypeDefinitionHandle Definition, bool IsValueType = false);
     protected readonly record struct ParameterSlot(string Name, SlotType Type);
 
     protected void DefineMethod(string name, InstructionEncoder il, int maxStack, IReadOnlyList<SlotType> locals,
@@ -128,7 +145,7 @@ public abstract class IlEmitter
         if (type.Definition.IsNil)
             encoder.PrimitiveType(type.Primitive);
         else
-            encoder.Type(type.Definition, isValueType: false);
+            encoder.Type(type.Definition, type.IsValueType);
     }
 
     protected BlobBuilder BuildExecutable(MethodDefinitionHandle entryPoint)

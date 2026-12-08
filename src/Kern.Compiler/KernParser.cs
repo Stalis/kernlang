@@ -7,16 +7,21 @@ public sealed class KernParser(ITokenStream tokens) : Parser(tokens)
     public CompilationUnitSyntax Parse()
     {
         var functions = new List<FunctionSyntax>();
-        var classes = new List<ClassSyntax>();
+        var aggregates = new List<AggregateSyntax>();
+        var enums = new List<EnumSyntax>();
         while (!IsEnd)
         {
             if (TryRead(TokenKind.Keyword, "class"))
-                classes.Add(ParseClass());
+                aggregates.Add(ParseAggregate(isStruct: false));
+            else if (TryRead(TokenKind.Keyword, "struct"))
+                aggregates.Add(ParseAggregate(isStruct: true));
+            else if (TryRead(TokenKind.Keyword, "enum"))
+                enums.Add(ParseEnum());
             else
                 functions.Add(ParseFunction());
         }
 
-        return new CompilationUnitSyntax(functions, classes);
+        return new CompilationUnitSyntax(functions, aggregates, enums);
     }
 
     private FunctionSyntax ParseFunction()
@@ -28,7 +33,7 @@ public sealed class KernParser(ITokenStream tokens) : Parser(tokens)
         return new FunctionSyntax(name, parameters, result, ParseBody());
     }
 
-    private ClassSyntax ParseClass()
+    private AggregateSyntax ParseAggregate(bool isStruct)
     {
         var name = Expect(TokenKind.Identifier);
         Token? baseName = TryRead(TokenKind.Colon) ? Expect(TokenKind.Identifier) : null;
@@ -64,7 +69,32 @@ public sealed class KernParser(ITokenStream tokens) : Parser(tokens)
             }
         }
 
-        return new ClassSyntax(name, baseName, fields, constructor, methods);
+        return new AggregateSyntax(name, isStruct, baseName, fields, constructor, methods);
+    }
+
+    private EnumSyntax ParseEnum()
+    {
+        var name = Expect(TokenKind.Identifier);
+        Expect(TokenKind.LeftBrace, "{");
+        var members = new List<EnumMemberSyntax>();
+        while (!TryRead(TokenKind.RightBrace))
+        {
+            var member = Expect(TokenKind.Identifier);
+            Token? value = null;
+            var negative = false;
+            if (TryRead(TokenKind.Operator, "="))
+            {
+                negative = TryRead(TokenKind.Operator, "-");
+                value = Expect(TokenKind.LiteralNumber);
+            }
+            members.Add(new EnumMemberSyntax(member, value, negative));
+            if (!TryRead(TokenKind.Comma))
+            {
+                Expect(TokenKind.RightBrace, "}");
+                break;
+            }
+        }
+        return new EnumSyntax(name, members);
     }
 
     private ConstructorSyntax ParseConstructor()
@@ -310,11 +340,14 @@ public sealed class KernParser(ITokenStream tokens) : Parser(tokens)
     }
 }
 
-public sealed record CompilationUnitSyntax(IReadOnlyList<FunctionSyntax> Functions, IReadOnlyList<ClassSyntax> Classes);
+public sealed record CompilationUnitSyntax(IReadOnlyList<FunctionSyntax> Functions, IReadOnlyList<AggregateSyntax> Aggregates,
+    IReadOnlyList<EnumSyntax> Enums);
 public sealed record FunctionSyntax(Token Name, IReadOnlyList<ParameterSyntax> Parameters, QualifiedName? ReturnType,
     IReadOnlyList<StatementSyntax> Body);
-public sealed record ClassSyntax(Token Name, Token? BaseName, IReadOnlyList<FieldSyntax> Fields, ConstructorSyntax? Constructor,
+public sealed record AggregateSyntax(Token Name, bool IsStruct, Token? BaseName, IReadOnlyList<FieldSyntax> Fields, ConstructorSyntax? Constructor,
     IReadOnlyList<MethodSyntax> Methods);
+public sealed record EnumSyntax(Token Name, IReadOnlyList<EnumMemberSyntax> Members);
+public sealed record EnumMemberSyntax(Token Name, Token? Value, bool Negative);
 public sealed record MethodSyntax(Token Name, IReadOnlyList<ParameterSyntax> Parameters, QualifiedName? ReturnType,
     MemberVisibility Visibility, IReadOnlyList<StatementSyntax> Body);
 public sealed record ConstructorSyntax(IReadOnlyList<ParameterSyntax> Parameters, BaseInitializerSyntax? BaseInitializer,

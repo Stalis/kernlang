@@ -8,24 +8,32 @@ public readonly record struct BoundSpan(SourcePosition Start, int Length)
     internal static BoundSpan From(Token token) => new(token.Position, token.Text.Length);
 }
 
-public readonly record struct KernType(PrimitiveTypeCode Primitive, BoundClass? Class = null)
+public readonly record struct KernType(PrimitiveTypeCode Primitive, BoundAggregate? Aggregate = null, BoundEnum? Enum = null)
 {
     public static readonly KernType Void = new(PrimitiveTypeCode.Void);
     public static readonly KernType Boolean = new(PrimitiveTypeCode.Boolean);
     public bool IsVoid => this == Void;
-    public override string ToString() => Class?.Name ?? Primitive.ToString();
+    public override string ToString() => Aggregate?.Name ?? Enum?.Name ?? Primitive.ToString();
 }
 
-public sealed record BoundProgram(BoundRoutine EntryPoint, IReadOnlyList<BoundRoutine> Functions, IReadOnlyList<BoundClass> Classes);
+public sealed record BoundProgram(BoundRoutine EntryPoint, IReadOnlyList<BoundRoutine> Functions, IReadOnlyList<BoundAggregate> Aggregates,
+    IReadOnlyList<BoundEnum> Enums);
 
-public sealed class BoundClass(string name, BoundSpan span)
+public sealed class BoundAggregate(string name, BoundSpan span, bool isStruct)
 {
     public string Name { get; } = name;
     public BoundSpan Span { get; } = span;
-    public BoundClass? BaseClass { get; internal set; }
+    public bool IsStruct { get; } = isStruct;
+    public BoundAggregate? BaseClass { get; internal set; }
     public BoundRoutine Constructor { get; internal set; } = null!;
     public IReadOnlyList<BoundField> Fields { get; internal set; } = [];
     public IReadOnlyList<BoundRoutine> Methods { get; internal set; } = [];
+}
+
+public sealed class BoundEnum(string name, IReadOnlyDictionary<string, int> members)
+{
+    public string Name { get; } = name;
+    public IReadOnlyDictionary<string, int> Members { get; } = members;
 }
 
 public sealed class BoundField(string name, KernType type, MemberVisibility visibility, BoundSpan span)
@@ -36,11 +44,11 @@ public sealed class BoundField(string name, KernType type, MemberVisibility visi
     public BoundSpan Span { get; } = span;
 }
 
-public sealed class BoundRoutine(string name, BoundClass? owner, IReadOnlyList<BoundVariable> parameters, KernType result,
+public sealed class BoundRoutine(string name, BoundAggregate? owner, IReadOnlyList<BoundVariable> parameters, KernType result,
     MemberVisibility visibility, BoundSpan span)
 {
     public string Name { get; } = name;
-    public BoundClass? Owner { get; } = owner;
+    public BoundAggregate? Owner { get; } = owner;
     public IReadOnlyList<BoundVariable> Parameters { get; } = parameters;
     public KernType Result { get; } = result;
     public MemberVisibility Visibility { get; } = visibility;
@@ -107,7 +115,19 @@ public sealed record BoundLoopJump(bool IsBreak, BoundSpan Span) : BoundStatemen
 public sealed record BoundDefer(BoundBlock Body, BoundSpan Span) : BoundStatement(Span);
 
 public abstract record BoundExpression(KernType Type, BoundSpan Span);
-public abstract record BoundPlace(KernType Type, BoundSpan Span) : BoundExpression(Type, Span);
+public abstract record BoundPlace(KernType Type, BoundSpan Span) : BoundExpression(Type, Span)
+{
+    internal static bool IsWritableStruct(BoundExpression expression)
+    {
+        while (expression is BoundFieldPlace field)
+        {
+            if (field.Receiver.Type.Aggregate is not { IsStruct: true })
+                return true;
+            expression = field.Receiver;
+        }
+        return expression is BoundSelf or BoundVariablePlace { Variable.IsParameter: false };
+    }
+}
 public sealed record BoundVariablePlace(BoundVariable Variable, BoundSpan Span) : BoundPlace(Variable.Type, Span);
 public sealed record BoundFieldPlace(BoundExpression Receiver, BoundField Field, BoundSpan Span) : BoundPlace(Field.Type, Span);
 public sealed record BoundSelf(KernType Type, BoundSpan Span) : BoundExpression(Type, Span);
@@ -124,8 +144,8 @@ public enum BoundBinaryOperator
 }
 public sealed record BoundBinary(BoundExpression Left, BoundBinaryOperator Operator, BoundExpression Right, KernType Type,
     BoundSpan Span) : BoundExpression(Type, Span);
-public sealed record BoundNew(BoundClass Class, IReadOnlyList<BoundExpression> Arguments, BoundSpan Span)
-    : BoundExpression(new KernType(default, Class), Span);
+public sealed record BoundNew(BoundAggregate Aggregate, IReadOnlyList<BoundExpression> Arguments, BoundSpan Span)
+    : BoundExpression(new KernType(default, Aggregate), Span);
 public sealed record BoundCall(BoundRoutine Method, BoundExpression? Receiver, IReadOnlyList<BoundExpression> Arguments, BoundSpan Span)
     : BoundExpression(Method.Result, Span);
 public sealed record BoundClrCall(MethodInfo Method, Type ReceiverType, BoundExpression? Receiver,
