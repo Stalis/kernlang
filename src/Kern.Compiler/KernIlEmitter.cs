@@ -88,10 +88,21 @@ public sealed class KernIlEmitter : IlEmitter
             CallBaseConstructor(il, parent is null ? default : methods[parent.Constructor]);
         }
 
-        foreach (var statement in routine.Body)
-            maxStack = Math.Max(maxStack, EmitStatement(il, statement, locals));
+        var result = routine.Result.IsVoid ? (SlotType?)null : ToSlot(routine.Result);
+        var context = new StatementContext(locals, result);
+        maxStack = Math.Max(maxStack, EmitStatements(il, routine.Body, context, null, 0));
+        if (context.ReturnLabel is { } returnLabel)
+        {
+            il.MarkLabel(returnLabel);
+            if (context.ReturnSlot is { } slot)
+                il.LoadLocal(slot);
+            il.OpCode(ILOpCode.Ret);
+        }
+        else if (FallsThrough(routine.Body))
+        {
+            il.OpCode(ILOpCode.Ret);
+        }
 
-        il.OpCode(ILOpCode.Ret);
         var attributes = routine.Visibility switch
         {
             MemberVisibility.Protected => MethodAttributes.Family,
@@ -102,11 +113,68 @@ public sealed class KernIlEmitter : IlEmitter
             attributes |= MethodAttributes.SpecialName | MethodAttributes.RTSpecialName;
         attributes |= routine.Owner is null ? MethodAttributes.Static : MethodAttributes.HideBySig;
 
-        DefineMethod(routine.Name, il, maxStack, locals, attributes, parameters, routine.Result.IsVoid ? null : ToSlot(routine.Result));
+        DefineMethod(routine.Name, il, maxStack, locals, attributes, parameters, result);
     }
 
-    private int EmitStatement(InstructionEncoder il, BoundStatement statement, List<SlotType> locals)
+    private readonly record struct LoopLabels(LabelHandle Check, LabelHandle Exit, int ProtectedDepth);
+
+    private sealed class StatementContext(List<SlotType> locals, SlotType? result)
     {
+        public List<SlotType> Locals { get; } = locals;
+        public LabelHandle? ReturnLabel { get; set; }
+        public SlotType? Result { get; } = result;
+        public int? ReturnSlot { get; set; }
+    }
+
+    private static bool FallsThrough(IReadOnlyList<BoundStatement> statements) =>
+        statements.Count == 0 || statements[^1].FallsThrough;
+
+    private int EmitStatements(InstructionEncoder il, IReadOnlyList<BoundStatement> statements, StatementContext context,
+        LoopLabels? loop, int protectedDepth)
+    {
+        var stack = 0;
+        List<(LabelHandle TryStart, BoundBlock Cleanup)>? deferred = null;
+        foreach (var statement in statements)
+        {
+            if (statement is BoundDefer registration)
+            {
+                // A preceding branch may target this offset, but only fallthrough may enter the try region.
+                il.OpCode(ILOpCode.Nop);
+                var start = il.DefineLabel();
+                il.MarkLabel(start);
+                (deferred ??= []).Add((start, registration.Body));
+                protectedDepth++;
+            }
+            else
+            {
+                stack = Math.Max(stack, EmitStatement(il, statement, context, loop, protectedDepth));
+            }
+        }
+
+        if (deferred is null)
+            return stack;
+
+        var fallsThrough = FallsThrough(statements);
+        for (var i = deferred.Count - 1; i >= 0; i--)
+        {
+            var (tryStart, cleanup) = deferred[i];
+            var handlerStart = il.DefineLabel();
+            var end = il.DefineLabel();
+            if (fallsThrough)
+                il.Branch(ILOpCode.Leave, end);
+            il.MarkLabel(handlerStart);
+            stack = Math.Max(stack, EmitStatements(il, cleanup.Statements, context, null, protectedDepth));
+            il.OpCode(ILOpCode.Endfinally);
+            il.MarkLabel(end);
+            il.ControlFlowBuilder!.AddFinallyRegion(tryStart, handlerStart, handlerStart, end);
+            protectedDepth--;
+        }
+        return stack;
+    }
+
+    private int EmitStatement(InstructionEncoder il, BoundStatement statement, StatementContext context, LoopLabels? loop, int protectedDepth)
+    {
+        var locals = context.Locals;
         switch (statement)
         {
             case BoundDeclaration declaration:
@@ -129,10 +197,74 @@ public sealed class KernIlEmitter : IlEmitter
                     il.OpCode(ILOpCode.Pop);
                 return expressionStack;
             case BoundReturn exit:
-                return exit.Value is null ? 0 : EmitExpression(il, exit.Value, locals);
+                var returnStack = exit.Value is null ? 0 : EmitExpression(il, exit.Value, locals);
+                if (protectedDepth == 0)
+                {
+                    il.OpCode(ILOpCode.Ret);
+                }
+                else
+                {
+                    if (context.Result is { } result)
+                    {
+                        if (context.ReturnSlot is null)
+                        {
+                            context.ReturnSlot = locals.Count;
+                            locals.Add(result);
+                        }
+                        il.StoreLocal(context.ReturnSlot.Value);
+                    }
+                    il.Branch(ILOpCode.Leave, context.ReturnLabel ??= il.DefineLabel());
+                }
+                return returnStack;
+            case BoundBlock block:
+                return EmitStatements(il, block.Statements, context, loop, protectedDepth);
+            case BoundIf branch:
+                return EmitIf(il, branch, context, loop, protectedDepth);
+            case BoundWhile cycle:
+                return EmitWhile(il, cycle, context, protectedDepth);
+            case BoundLoopJump jump:
+                var target = loop!.Value;
+                il.Branch(protectedDepth == target.ProtectedDepth ? ILOpCode.Br : ILOpCode.Leave,
+                    jump.IsBreak ? target.Exit : target.Check);
+                return 0;
             default:
                 throw new InvalidOperationException("Unknown bound statement.");
         }
+    }
+
+    private int EmitIf(InstructionEncoder il, BoundIf branch, StatementContext context, LoopLabels? loop, int protectedDepth)
+    {
+        var alternate = il.DefineLabel();
+        var stack = EmitExpression(il, branch.Condition, context.Locals);
+        il.Branch(ILOpCode.Brfalse, alternate);
+        stack = Math.Max(stack, EmitStatements(il, branch.Body.Statements, context, loop, protectedDepth));
+        var skipAlternative = branch.Alternative is not null && branch.Body.FallsThrough;
+        var end = skipAlternative ? il.DefineLabel() : default;
+        if (skipAlternative)
+            il.Branch(ILOpCode.Br, end);
+        il.MarkLabel(alternate);
+        if (branch.Alternative is { } alternative)
+            stack = Math.Max(stack, EmitStatement(il, alternative, context, loop, protectedDepth));
+        if (skipAlternative)
+            il.MarkLabel(end);
+        return stack;
+    }
+
+    private int EmitWhile(InstructionEncoder il, BoundWhile cycle, StatementContext context, int protectedDepth)
+    {
+        var loop = new LoopLabels(il.DefineLabel(), il.DefineLabel(), protectedDepth);
+        il.MarkLabel(loop.Check);
+        var stack = 0;
+        if (!cycle.IsUnconditional)
+        {
+            stack = EmitExpression(il, cycle.Condition, context.Locals);
+            il.Branch(ILOpCode.Brfalse, loop.Exit);
+        }
+        stack = Math.Max(stack, EmitStatements(il, cycle.Body.Statements, context, loop, protectedDepth));
+        if (cycle.Body.FallsThrough)
+            il.Branch(ILOpCode.Br, loop.Check);
+        il.MarkLabel(loop.Exit);
+        return stack;
     }
 
     private int EmitExpression(InstructionEncoder il, BoundExpression expression, List<SlotType> locals)

@@ -2,6 +2,8 @@ namespace Kern.Compiler;
 
 public sealed class KernParser(ITokenStream tokens) : Parser(tokens)
 {
+    private const int MaxBlockDepth = 256;
+
     public CompilationUnitSyntax Parse()
     {
         var functions = new List<FunctionSyntax>();
@@ -94,7 +96,7 @@ public sealed class KernParser(ITokenStream tokens) : Parser(tokens)
         return parameters;
     }
 
-    private IReadOnlyList<StatementSyntax> ParseBody()
+    private IReadOnlyList<StatementSyntax> ParseBody(int depth = 0)
     {
         Expect(TokenKind.LeftBrace, "{");
 
@@ -104,21 +106,52 @@ public sealed class KernParser(ITokenStream tokens) : Parser(tokens)
             if (IsEnd)
                 throw Unexpected("'}'");
 
-            var statement = ParseStatement();
-            body.Add(statement);
+            body.Add(ParseStatement(depth));
             TryRead(TokenKind.Semicolon);
-            if (statement is ReturnSyntax)
-            {
-                Expect(TokenKind.RightBrace, "}");
-                break;
-            }
         }
 
         return body;
     }
 
-    private StatementSyntax ParseStatement()
+    private BlockSyntax ParseBlock(int depth)
     {
+        var start = Peek() ?? throw Unexpected("'{'");
+        return new BlockSyntax(start, ParseBody(depth + 1));
+    }
+
+    private StatementSyntax ParseStatement(int depth)
+    {
+        if (depth >= MaxBlockDepth)
+            throw Unexpected("a statement within the block nesting limit");
+
+        if (Peek() is { Kind: TokenKind.LeftBrace })
+            return ParseBlock(depth);
+        if (Peek() is { Kind: TokenKind.Keyword, Text: "if" or "while" } control)
+        {
+            Read();
+            var condition = ParseExpression();
+            var body = ParseBlock(depth);
+            if (control.Text == "while")
+                return new WhileSyntax(control, condition, body);
+
+            StatementSyntax? alternative = null;
+            if (TryRead(TokenKind.Keyword, "else"))
+                alternative = Peek() is { Kind: TokenKind.Keyword, Text: "if" } ? ParseStatement(depth + 1) : ParseBlock(depth);
+            return new IfSyntax(control, condition, body, alternative);
+        }
+
+        if (Peek() is { Kind: TokenKind.Keyword, Text: "break" or "continue" } jump)
+        {
+            Read();
+            return new LoopJumpSyntax(jump, IsBreak: jump.Text == "break");
+        }
+
+        if (Peek() is { Kind: TokenKind.Keyword, Text: "defer" } defer)
+        {
+            Read();
+            return new DeferSyntax(defer, ParseBlock(depth));
+        }
+
         if (Peek() is { Kind: TokenKind.Keyword, Text: "return" } keyword)
         {
             Read();
@@ -296,6 +329,11 @@ public sealed record CallStatementSyntax(InvocationSyntax Call) : StatementSynta
 public sealed record VariableSyntax(Token Name, QualifiedName? Type, ExpressionSyntax Initializer) : StatementSyntax;
 public sealed record AssignmentSyntax(ExpressionSyntax Target, ExpressionSyntax Value) : StatementSyntax;
 public sealed record ReturnSyntax(Token Keyword, ExpressionSyntax? Value) : StatementSyntax;
+public sealed record BlockSyntax(Token OpenBrace, IReadOnlyList<StatementSyntax> Statements) : StatementSyntax;
+public sealed record IfSyntax(Token Keyword, ExpressionSyntax Condition, BlockSyntax Body, StatementSyntax? Alternative) : StatementSyntax;
+public sealed record WhileSyntax(Token Keyword, ExpressionSyntax Condition, BlockSyntax Body) : StatementSyntax;
+public sealed record LoopJumpSyntax(Token Keyword, bool IsBreak) : StatementSyntax;
+public sealed record DeferSyntax(Token Keyword, BlockSyntax Body) : StatementSyntax;
 
 public abstract record ExpressionSyntax(Token Token)
 {

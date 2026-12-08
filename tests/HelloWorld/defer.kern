@@ -1,0 +1,31 @@
+fn main() {
+    if false { defer { print("never registered") } }
+    {
+        var message = "original"
+        defer { print(message) }
+        defer { print("inner") }
+        message = "changed"
+    }
+    print(snapshot())
+
+    var i = 0
+    while i < 4 {
+        i = i + 1
+        defer { print(i) }
+        if i == 1 { print("tick"); continue }
+        if i == 2 { break }
+    }
+
+    {
+        defer {
+            defer { print("done") }
+            while true { print(4); break }
+        }
+    }
+}
+
+fn snapshot(): i64 {
+    var value = 10
+    defer { value = 90; print("returned") }
+    return value
+}

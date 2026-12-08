@@ -53,11 +53,58 @@ public sealed class BoundRoutine(string name, BoundClass? owner, IReadOnlyList<B
 
 public sealed record BoundVariable(string Name, KernType Type, int Ordinal, bool IsParameter, BoundSpan Span);
 
-public abstract record BoundStatement(BoundSpan Span);
+[Flags]
+internal enum FlowExit { None = 0, Next = 1, Break = 2 }
+
+public abstract record BoundStatement(BoundSpan Span)
+{
+    internal virtual FlowExit Exits => FlowExit.Next;
+    internal bool FallsThrough => (Exits & FlowExit.Next) != 0;
+}
 public sealed record BoundDeclaration(BoundVariable Variable, BoundExpression Value, BoundSpan Span) : BoundStatement(Span);
 public sealed record BoundAssignment(BoundPlace Target, BoundExpression Value, BoundSpan Span) : BoundStatement(Span);
 public sealed record BoundExpressionStatement(BoundExpression Expression, BoundSpan Span) : BoundStatement(Span);
-public sealed record BoundReturn(BoundExpression? Value, BoundSpan Span) : BoundStatement(Span);
+public sealed record BoundReturn(BoundExpression? Value, BoundSpan Span) : BoundStatement(Span)
+{
+    internal override FlowExit Exits => FlowExit.None;
+}
+
+public sealed record BoundBlock(IReadOnlyList<BoundStatement> Statements, BoundSpan Span) : BoundStatement(Span)
+{
+    internal override FlowExit Exits
+    {
+        get
+        {
+            var exits = FlowExit.Next;
+            foreach (var statement in Statements)
+            {
+                if ((exits & FlowExit.Next) == 0)
+                    break;
+                exits = (exits & ~FlowExit.Next) | statement.Exits;
+            }
+            return exits;
+        }
+    }
+}
+
+public sealed record BoundIf(BoundExpression Condition, BoundBlock Body, BoundStatement? Alternative, BoundSpan Span)
+    : BoundStatement(Span)
+{
+    internal override FlowExit Exits => Body.Exits | (Alternative?.Exits ?? FlowExit.Next);
+}
+
+public sealed record BoundWhile(BoundExpression Condition, BoundBlock Body, BoundSpan Span) : BoundStatement(Span)
+{
+    internal bool IsUnconditional => Condition is BoundInteger { Value: 1 };
+    internal override FlowExit Exits => !IsUnconditional || (Body.Exits & FlowExit.Break) != 0 ? FlowExit.Next : FlowExit.None;
+}
+
+public sealed record BoundLoopJump(bool IsBreak, BoundSpan Span) : BoundStatement(Span)
+{
+    internal override FlowExit Exits => IsBreak ? FlowExit.Break : FlowExit.None;
+}
+
+public sealed record BoundDefer(BoundBlock Body, BoundSpan Span) : BoundStatement(Span);
 
 public abstract record BoundExpression(KernType Type, BoundSpan Span);
 public abstract record BoundPlace(KernType Type, BoundSpan Span) : BoundExpression(Type, Span);

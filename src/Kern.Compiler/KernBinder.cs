@@ -153,7 +153,7 @@ public sealed class KernBinder
     {
         var scope = new RoutineScope(routine);
         foreach (var parameter in routine.Parameters)
-            scope.Named.Add(parameter.Name, parameter);
+            scope.Names.Variables.Add(parameter.Name, parameter);
 
         if (routine.IsConstructor)
         {
@@ -169,15 +169,45 @@ public sealed class KernBinder
         }
 
         scope.SelfAvailable = true;
-        var body = new BoundStatement[statements.Count];
-        for (var i = 0; i < body.Length; i++)
-            body[i] = BindStatement(statements[i], scope);
-
-        if (!routine.Result.IsVoid && (body.Length == 0 || body[^1] is not BoundReturn))
+        var body = BindStatements(statements, scope);
+        if (!routine.Result.IsVoid && (body.Count == 0 || body[^1].FallsThrough))
             throw Error(routine.Span, $"{(routine.Owner is null ? "Function" : "Method")} '{routine.Name}' must return a value.");
 
         routine.Body = body;
         routine.Locals = scope.Locals;
+    }
+
+    private IReadOnlyList<BoundStatement> BindStatements(IReadOnlyList<StatementSyntax> statements, RoutineScope scope)
+    {
+        if (statements.Count == 0)
+            return [];
+
+        var body = new BoundStatement[statements.Count];
+        for (var i = 0; i < body.Length; i++)
+        {
+            var statement = BindStatement(statements[i], scope);
+            if (i > 0 && !body[i - 1].FallsThrough)
+                throw Error(statement.Span, "Unreachable statement.");
+            body[i] = statement;
+        }
+        return body;
+    }
+
+    private BoundBlock BindBlock(BlockSyntax block, RoutineScope scope)
+    {
+        var parent = scope.Names;
+        scope.Names = new NameScope(parent);
+        var statements = BindStatements(block.Statements, scope);
+        scope.Names = parent;
+        return new BoundBlock(statements, BoundSpan.From(block.OpenBrace));
+    }
+
+    private BoundExpression BindCondition(Token keyword, ExpressionSyntax condition, RoutineScope scope)
+    {
+        var expression = BindExpression(condition, scope);
+        if (expression.Type != KernType.Boolean)
+            throw Error(expression.Span, $"'{keyword.Text}' condition requires Boolean, found {expression.Type}.");
+        return expression;
     }
 
     private BoundStatement BindStatement(StatementSyntax statement, RoutineScope scope)
@@ -186,7 +216,7 @@ public sealed class KernBinder
         {
             case VariableSyntax variable:
             {
-                if (scope.Named.ContainsKey(variable.Name.Text))
+                if (scope.Names.Find(variable.Name.Text) is not null)
                     throw Error(variable.Name, $"Duplicate variable '{variable.Name.Text}'.");
 
                 var expected = variable.Type is { } annotation ? ResolveType(annotation) : (KernType?)null;
@@ -196,7 +226,7 @@ public sealed class KernBinder
 
                 var span = BoundSpan.From(variable.Name);
                 var symbol = new BoundVariable(variable.Name.Text, expected ?? value.Type, scope.Locals.Count, false, span);
-                scope.Named.Add(symbol.Name, symbol);
+                scope.Names.Variables.Add(symbol.Name, symbol);
                 scope.Locals.Add(symbol);
                 return new BoundDeclaration(symbol, value, span);
             }
@@ -207,6 +237,29 @@ public sealed class KernBinder
                 return new BoundExpressionStatement(call, call.Span);
             case ReturnSyntax exit:
                 return BindReturn(exit, scope);
+            case BlockSyntax block:
+                return BindBlock(block, scope);
+            case IfSyntax branch:
+                return new BoundIf(BindCondition(branch.Keyword, branch.Condition, scope), BindBlock(branch.Body, scope),
+                    branch.Alternative is { } alternative ? BindStatement(alternative, scope) : null, BoundSpan.From(branch.Keyword));
+            case WhileSyntax loop:
+                var condition = BindCondition(loop.Keyword, loop.Condition, scope);
+                scope.LoopDepth++;
+                var body = BindBlock(loop.Body, scope);
+                scope.LoopDepth--;
+                return new BoundWhile(condition, body, BoundSpan.From(loop.Keyword));
+            case LoopJumpSyntax jump:
+                if (scope.LoopDepth == 0)
+                    throw Error(jump.Keyword, $"'{jump.Keyword.Text}' is only allowed inside a loop.");
+                return new BoundLoopJump(jump.IsBreak, BoundSpan.From(jump.Keyword));
+            case DeferSyntax deferred:
+                var outerLoopDepth = scope.LoopDepth;
+                scope.LoopDepth = 0;
+                scope.DeferDepth++;
+                var cleanup = BindBlock(deferred.Body, scope);
+                scope.DeferDepth--;
+                scope.LoopDepth = outerLoopDepth;
+                return new BoundDefer(cleanup, BoundSpan.From(deferred.Keyword));
             default:
                 throw new CompilationException("Unsupported statement.");
         }
@@ -214,6 +267,9 @@ public sealed class KernBinder
 
     private BoundReturn BindReturn(ReturnSyntax exit, RoutineScope scope)
     {
+        if (scope.DeferDepth != 0)
+            throw Error(exit.Keyword, "'return' is not allowed inside defer.");
+
         var expected = scope.Routine.Result;
         var span = BoundSpan.From(exit.Keyword);
         if (exit.Value is null)
@@ -353,7 +409,7 @@ public sealed class KernBinder
         }
 
         var methodName = name.Suffix[^1];
-        if (scope.Named.ContainsKey(name.First.Text) || name.First.Text == "self")
+        if (scope.Names.Find(name.First.Text) is not null || name.First.Text == "self")
             return BindInstanceCall(call, methodName, BindName(name, scope, name.Suffix.Count - 1), scope, depth);
 
         var typeName = name.Suffix.Count == 1 ? name.First.Text
@@ -568,7 +624,7 @@ public sealed class KernBinder
         value.Class is null ? value.Primitive : throw Error(site, $"Kern class '{value}' cannot be passed as a .NET argument.");
 
     private static BoundVariable FindVariable(Token name, RoutineScope scope) =>
-        scope.Named.TryGetValue(name.Text, out var local) ? local : throw Error(name, $"Unknown variable '{name.Text}'.");
+        scope.Names.Find(name.Text) ?? throw Error(name, $"Unknown variable '{name.Text}'.");
 
     private KernType ResolveType(QualifiedName name)
     {
@@ -704,8 +760,26 @@ public sealed class KernBinder
     {
         public BoundRoutine Routine { get; } = routine;
         public bool SelfAvailable { get; set; }
-        public Dictionary<string, BoundVariable> Named { get; } = new(StringComparer.Ordinal);
+        public int LoopDepth { get; set; }
+        public int DeferDepth { get; set; }
+        public NameScope Names { get; set; } = new(null);
         public List<BoundVariable> Locals { get; } = [];
+    }
+
+    private sealed class NameScope(NameScope? parent)
+    {
+        private NameScope? Parent { get; } = parent;
+        public Dictionary<string, BoundVariable> Variables { get; } = new(StringComparer.Ordinal);
+
+        public BoundVariable? Find(string name)
+        {
+            for (NameScope? scope = this; scope is not null; scope = scope.Parent)
+            {
+                if (scope.Variables.TryGetValue(name, out var variable))
+                    return variable;
+            }
+            return null;
+        }
     }
 }
 

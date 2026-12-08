@@ -29,6 +29,7 @@ public class KernLexer(StringReader reader) : Lexer(reader)
         var text = ReadRun(c => c == '_' || char.IsLetterOrDigit(c));
         var kind = text is "comptime" or "fn" or "if" or "return" or "struct" or "class" or "const" or "self" or "var"
             or "init" or "new" or "base" or "public" or "protected" or "true" or "false"
+            or "else" or "while" or "break" or "continue" or "defer"
             ? TokenKind.Keyword
             : TokenKind.Identifier;
         return (kind, text);

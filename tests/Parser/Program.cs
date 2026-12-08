@@ -155,6 +155,33 @@ ExpectBindingError("fn main() { var n: Int32 = 2147483648 }",
     "1:28: Numeric literal '2147483648' is out of range for Int32.");
 Console.WriteLine("Binder checks passed.");
 
+var unwind = KernBinder.Bind(Parse("""
+    fn main() {
+        defer { print("outer") }
+        defer { print("inner") }
+        System.Int32.Parse("not a number")
+    }
+    """));
+var image = KernIlEmitter.Emit(unwind, "DeferUnwindTest");
+var entryPoint = System.Reflection.Assembly.Load(image.ToArray()).EntryPoint!;
+using var captured = new StringWriter();
+var output = Console.Out;
+try
+{
+    Console.SetOut(captured);
+    entryPoint.Invoke(null, null);
+    throw new InvalidOperationException("Expected the CLR exception to propagate.");
+}
+catch (System.Reflection.TargetInvocationException error) when (error.InnerException is FormatException)
+{
+    Equal($"inner{Environment.NewLine}outer{Environment.NewLine}", captured.ToString());
+}
+finally
+{
+    Console.SetOut(output);
+}
+Console.WriteLine("Defer unwind check passed.");
+
 static CompilationUnitSyntax Parse(string source)
 {
     using var reader = new StringReader(source);

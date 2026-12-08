@@ -1,0 +1,43 @@
+fn main() {
+    print(factorial(5))
+    print(factorial(0))
+    classify(-1)
+    classify(0)
+    classify(1)
+    while false { print("unreachable at runtime") }
+
+    var row = 0
+    while row < 3 {
+        row = row + 1
+        if row == 3 { break }
+        var col = 0
+        while true {
+            col = col + 1
+            if col == 1 { continue }
+            print(row * 10 + col)
+            break
+        }
+    }
+
+    var count = 0
+    while count < 4 { count = count + 1 }
+    print(count)
+    { var local = 7; print(local) }
+    { var local = 8; print(local) }
+    print(fromLoop())
+}
+
+fn factorial(n: i64): i64 {
+    if n <= 1 { return 1 }
+    else { return n * factorial(n - 1) }
+}
+
+fn classify(n: i64) {
+    if n < 0 { print("negative") }
+    else if n == 0 { print("zero") }
+    else { print("positive") }
+}
+
+fn fromLoop(): i64 {
+    while true { return 9 }
+}
