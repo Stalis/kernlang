@@ -1,0 +1,50 @@
+interface Read { fn get(): i64; }
+interface Add { fn add(delta: i64): i64; }
+interface Marker {}
+
+class Base {
+    public fn get(): i64 { return 2 }
+}
+class Named: Base, Add, Read, Marker {
+    public fn add(delta: i64): i64 { return delta + 10 }
+}
+class Derived: Named {}
+class Other: Read {
+    public fn get(): i64 { return 3 }
+}
+class Holder { public item: Read }
+struct Count: Read, Add {
+    public value: i64
+    init(value: i64) { self.value = value }
+    public fn get(): i64 { return self.value }
+    public fn add(delta: i64): i64 {
+        self.value = self.value + delta
+        return self.value
+    }
+}
+
+fn main() {
+    var read: Read = new Derived()
+    print(read.get())
+    read = new Other()
+    print(read.get())
+    print(apply(new Named()))
+
+    var count = new Count(5)
+    var boxed: Add = count
+    print(boxed.add(2))
+    print(boxed.add(3))
+    print(count.value)
+    print(apply(count))
+    print(asRead(count).get())
+
+    var holder = new Holder()
+    holder.item = count
+    print(holder.item.get())
+    var items = new Read[1]
+    items[0] = new Count(40)
+    print(items[0].get())
+}
+
+fn apply(item: Add): i64 { return item.add(2) }
+fn asRead(value: Count): Read { return value }

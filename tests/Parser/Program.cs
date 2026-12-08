@@ -90,7 +90,7 @@ Equal("System.String", item.Fields[0].Type.ToString());
 Equal(MemberVisibility.Public, item.Fields[0].Visibility);
 Equal(MemberVisibility.Private, item.Fields[1].Visibility);
 Equal(MemberVisibility.Protected, item.Fields[2].Visibility);
-Equal("Item", fieldClass.Aggregates[1].BaseName?.Text);
+Equal("Item", fieldClass.Aggregates[1].Bases.Single().Text);
 var target = (NameSyntax)((AssignmentSyntax)item.Constructor!.Body.Single()).Target;
 Equal("self.count", target.Name.ToString());
 var fieldPrint = ((CallStatementSyntax)fieldClass.Functions.Single().Body.Single()).Call;
@@ -221,6 +221,35 @@ ExpectInvocationError<IndexOutOfRangeException>(readArray, [new long[1], -1L]);
 ExpectInvocationError<IndexOutOfRangeException>(writeArray, [new long[1], 1L]);
 ExpectInvocationError<OverflowException>(writeArray, [new long[1], 4294967296L]);
 Console.WriteLine("CLR array signature and bounds checks passed.");
+
+var interfaceProgram = KernBinder.Bind(Parse("""
+    interface Empty {}
+    interface I { fn get(): i64; }
+    enum State { Ready }
+    class C: I, Empty { public fn get(): i64 { return 42 } }
+    fn makeContract(): I { return new C() }
+    fn main() {}
+    """));
+var interfaceImage = KernIlEmitter.Emit(interfaceProgram, "InterfaceTest");
+var interfaceAssembly = System.Reflection.Assembly.Load(interfaceImage.ToArray());
+var contractType = interfaceAssembly.GetType("I", throwOnError: true)!;
+var contractMethod = contractType.GetMethod("get")!;
+var factory = interfaceAssembly.EntryPoint!.DeclaringType!.GetMethod("makeContract")!;
+Equal(true, contractType.IsInterface);
+Equal(true, contractMethod.IsAbstract);
+Equal(contractType, factory.ReturnType);
+Equal(42L, contractMethod.Invoke(factory.Invoke(null, null), null));
+ExpectBindingError("interface I { fn get(): i64; } class A: I {} fn main() {}",
+    "1:38: Type 'A' does not implement 'I.get'.");
+ExpectBindingError("interface I { fn get(): i64; } class A: I { fn get(): i64 { return 1 } } fn main() {}",
+    "1:48: Method 'A.get' must be public and match 'I.get'.");
+ExpectBindingError("interface I { fn get(): i64; } struct S: I { public fn get(): Int32 { return 1 } } fn main() {}",
+    "1:56: Method 'S.get' must be public and match 'I.get'.");
+ExpectBindingError("interface I { fn get(): i64; } class A { public fn get(): i64 { return 1 } } fn main() { var x: I = new A() }",
+    "1:94: Variable 'x' requires I, found A.");
+ExpectBindingError("interface I {} class A: I, I {} fn main() {}", "1:28: Duplicate interface 'I' on 'A'.");
+ExpectBindingError("interface I {} fn main() { new I() }", "1:32: Cannot instantiate interface 'I'.");
+Console.WriteLine("CLR interface metadata, dispatch and binding checks passed.");
 
 static void ExpectInvocationError<T>(System.Reflection.MethodInfo method, object?[] arguments) where T : Exception
 {

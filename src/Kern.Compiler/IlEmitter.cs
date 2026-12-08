@@ -40,6 +40,13 @@ public abstract class IlEmitter
             default, metadata.GetOrAddString(name),
             baseType.IsNil ? ReferenceType(isStruct ? typeof(ValueType) : typeof(object)) : (EntityHandle)baseType, firstField, firstMethod);
 
+    protected void DefineInterface(string name, MethodDefinitionHandle firstMethod, FieldDefinitionHandle firstField) =>
+        metadata.AddTypeDefinition(TypeAttributes.Public | TypeAttributes.Interface | TypeAttributes.Abstract,
+            default, metadata.GetOrAddString(name), default, firstField, firstMethod);
+
+    protected void ImplementInterface(TypeDefinitionHandle type, TypeDefinitionHandle contract) =>
+        metadata.AddInterfaceImplementation(type, contract);
+
     protected void DefineEnum(string name, TypeDefinitionHandle definition, MethodDefinitionHandle firstMethod,
         FieldDefinitionHandle firstField, IReadOnlyDictionary<string, int> members)
     {
@@ -145,6 +152,15 @@ public abstract class IlEmitter
         }
 
         var bodyOffset = bodyEncoder.AddMethodBody(il, maxStack: maxStack, localVariablesSignature: localSignature);
+        AddMethod(name, attributes, parameters, result, bodyOffset);
+    }
+
+    protected void DefineInterfaceMethod(string name, IReadOnlyList<ParameterSlot> parameters, SlotType? result) =>
+        AddMethod(name, MethodAttributes.Public | MethodAttributes.Abstract | MethodAttributes.Virtual |
+            MethodAttributes.NewSlot | MethodAttributes.HideBySig, parameters, result, bodyOffset: -1);
+
+    private void AddMethod(string name, MethodAttributes attributes, IReadOnlyList<ParameterSlot> parameters, SlotType? result, int bodyOffset)
+    {
         var firstParameter = MetadataTokens.ParameterHandle(metadata.GetRowCount(TableIndex.Param) + 1);
         for (var i = 0; i < parameters.Count; i++)
             metadata.AddParameter(ParameterAttributes.None, metadata.GetOrAddString(parameters[i].Name), i + 1);

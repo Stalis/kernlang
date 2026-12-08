@@ -10,6 +10,7 @@ public sealed class KernBinder
     private readonly Dictionary<string, BoundRoutine> functions = new(StringComparer.Ordinal);
     private readonly Dictionary<string, AggregateScope> aggregates = new(StringComparer.Ordinal);
     private readonly Dictionary<string, BoundEnum> enums = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, BoundInterface> interfaces = new(StringComparer.Ordinal);
     private readonly Dictionary<PrimitiveTypeCode, MethodInfo> printMethods = new();
 
     private KernBinder() { }
@@ -33,6 +34,18 @@ public sealed class KernBinder
         for (var i = 0; i < declaredEnums.Length; i++)
             declaredEnums[i] = BindEnum(syntax.Enums[i]);
 
+        var declaredInterfaces = new BoundInterface[syntax.Interfaces.Count];
+        for (var i = 0; i < declaredInterfaces.Length; i++)
+        {
+            var name = syntax.Interfaces[i].Name;
+            var contract = new BoundInterface(name.Text);
+            if (aggregates.ContainsKey(name.Text) || enums.ContainsKey(name.Text) || !interfaces.TryAdd(name.Text, contract))
+                throw Error(name, $"Duplicate type '{name.Text}'.");
+            declaredInterfaces[i] = contract;
+        }
+        for (var i = 0; i < declaredInterfaces.Length; i++)
+            BindInterface(syntax.Interfaces[i], declaredInterfaces[i]);
+
         var declaredFunctions = new BoundRoutine[syntax.Functions.Count];
         for (var i = 0; i < declaredFunctions.Length; i++)
         {
@@ -53,21 +66,15 @@ public sealed class KernBinder
         if (!functions.TryGetValue("main", out var entryPoint))
             throw new CompilationException("Expected an entry point 'fn main()'.");
 
-        foreach (var declaration in syntax.Aggregates)
-        {
-            if (declaration.BaseName is not { } name)
-                continue;
-            if (declaration.IsStruct)
-                throw Error(name, "A struct cannot inherit another type.");
-            if (!aggregates.TryGetValue(name.Text, out var baseClass) || baseClass.Type.IsStruct)
-                throw Error(name, $"Unknown base class '{name.Text}'.");
-            aggregates[declaration.Name.Text].Type.BaseClass = baseClass.Type;
-        }
+        for (var i = 0; i < declaredAggregates.Length; i++)
+            BindBases(syntax.Aggregates[i].Bases, declaredAggregates[i]);
 
         ValidateInheritance(declaredAggregates);
         foreach (var aggregate in syntax.Aggregates)
             BindMembers(aggregate);
         ValidateStructLayouts(declaredAggregates);
+        foreach (var type in declaredAggregates)
+            ValidateImplementations(type);
 
         for (var i = 0; i < declaredFunctions.Length; i++)
             BindBody(declaredFunctions[i], syntax.Functions[i].Body);
@@ -81,7 +88,78 @@ public sealed class KernBinder
                 BindBody(type.Methods[j], declaration.Methods[j].Body);
         }
 
-        return new BoundProgram(entryPoint, declaredFunctions, declaredAggregates, declaredEnums);
+        return new BoundProgram(entryPoint, declaredFunctions, declaredAggregates, declaredEnums, declaredInterfaces);
+    }
+
+    private void BindInterface(InterfaceSyntax declaration, BoundInterface contract)
+    {
+        var methods = new Dictionary<string, BoundRoutine>(declaration.Methods.Count, StringComparer.Ordinal);
+        foreach (var method in declaration.Methods)
+        {
+            var name = method.Name;
+            if (methods.ContainsKey(name.Text))
+                throw Error(name, $"Duplicate interface method '{contract.Name}.{name.Text}'.");
+            var result = method.ReturnType is { } annotation ? ResolveType(annotation) : KernType.Void;
+            methods.Add(name.Text, new BoundRoutine(name.Text, null, BindParameters(method.Parameters, firstArgument: 1),
+                result, MemberVisibility.Public, BoundSpan.From(name)) { Interface = contract });
+        }
+        contract.Methods = methods;
+    }
+
+    private void BindBases(IReadOnlyList<Token> bases, BoundAggregate type)
+    {
+        List<BoundInterface>? contracts = null;
+        for (var i = 0; i < bases.Count; i++)
+        {
+            var name = bases[i];
+            if (interfaces.TryGetValue(name.Text, out var contract))
+            {
+                if (contracts is not null && contracts.Contains(contract))
+                    throw Error(name, $"Duplicate interface '{name.Text}' on '{type.Name}'.");
+                (contracts ??= []).Add(contract);
+            }
+            else if (aggregates.TryGetValue(name.Text, out var parent) && !parent.Type.IsStruct)
+            {
+                if (type.IsStruct)
+                    throw Error(name, "A struct cannot inherit another type.");
+                if (i != 0)
+                    throw Error(name, "A base class must be listed first and cannot be repeated.");
+                type.BaseClass = parent.Type;
+            }
+            else
+            {
+                throw Error(name, i == 0 && !type.IsStruct ? $"Unknown base class '{name.Text}'." : $"Unknown interface '{name.Text}'.");
+            }
+        }
+        type.Interfaces = contracts ?? [];
+    }
+
+    private void ValidateImplementations(BoundAggregate type)
+    {
+        foreach (var contract in type.Interfaces)
+        {
+            foreach (var signature in contract.Methods.Values)
+            {
+                var method = FindMethod(type, signature.Name);
+                if (method is null)
+                    throw Error(type.Span, $"Type '{type.Name}' does not implement '{contract.Name}.{signature.Name}'.");
+                if (method.Visibility != MemberVisibility.Public || !SameSignature(method, signature))
+                    throw Error(method.Span, $"Method '{method.Owner!.Name}.{method.Name}' must be public and match '{contract.Name}.{signature.Name}'.");
+                method.ImplementsInterfaceMethod = true;
+            }
+        }
+    }
+
+    private static bool SameSignature(BoundRoutine method, BoundRoutine signature)
+    {
+        if (method.Result != signature.Result || method.Parameters.Count != signature.Parameters.Count)
+            return false;
+        for (var i = 0; i < method.Parameters.Count; i++)
+        {
+            if (method.Parameters[i].Type != signature.Parameters[i].Type)
+                return false;
+        }
+        return true;
     }
 
     private BoundEnum BindEnum(EnumSyntax declaration)
@@ -298,7 +376,7 @@ public sealed class KernBinder
                 var expected = variable.Type is { } annotation ? ResolveType(annotation) : (KernType?)null;
                 var value = BindExpression(variable.Initializer, scope, int32Literals: expected?.Primitive == PrimitiveTypeCode.Int32);
                 if (expected is { } type)
-                    RequireType(variable.Name, type, value.Type, "Variable");
+                    value = RequireType(variable.Name, type, value, "Variable");
 
                 var span = BoundSpan.From(variable.Name);
                 var symbol = new BoundVariable(variable.Name.Text, expected ?? value.Type, scope.Locals.Count, false, span);
@@ -361,7 +439,7 @@ public sealed class KernBinder
         var value = BindExpression(exit.Value, scope, int32Literals: expected.Primitive == PrimitiveTypeCode.Int32);
         if (!IsAssignable(expected, value.Type))
             throw Error(exit.Value.Token, $"Return value requires {expected}, found {value.Type}.");
-        return new BoundReturn(value, span);
+        return new BoundReturn(ConvertAssignable(expected, value), span);
     }
 
     private BoundAssignment BindAssignment(AssignmentSyntax assignment, RoutineScope scope)
@@ -411,10 +489,11 @@ public sealed class KernBinder
         {
             if (!IsAssignable(target.Type, value.Type))
                 throw Error(site, $"Array element requires {target.Type}, found {value.Type}.");
+            value = ConvertAssignable(target.Type, value);
         }
         else
         {
-            RequireType(site, target.Type, value.Type, target is BoundFieldPlace ? "Field" : "Variable");
+            value = RequireType(site, target.Type, value, target is BoundFieldPlace ? "Field" : "Variable");
         }
         return new BoundAssignment(target, value, target.Span);
     }
@@ -512,6 +591,8 @@ public sealed class KernBinder
         if (call is NewSyntax creation)
         {
             var className = creation.ClassName;
+            if (!className.IsQualified && interfaces.ContainsKey(className.First.Text))
+                throw Error(creation.Token, $"Cannot instantiate interface '{className}'.");
             if (className.IsQualified || !aggregates.TryGetValue(className.First.Text, out var type))
                 throw Error(creation.Token, $"Unknown Kern class '{className}'.");
             return new BoundNew(type.Type, BindKernArguments(type.Type.Constructor, call.Arguments, span, scope, depth), span);
@@ -553,12 +634,17 @@ public sealed class KernBinder
 
     private BoundExpression BindInstanceCall(InvocationSyntax call, Token name, BoundExpression receiver, RoutineScope scope, int depth)
     {
-        for (var type = receiver.Type.Aggregate; type is not null; type = type.BaseClass)
+        var span = BoundSpan.From(name);
+        if (receiver.Type.Interface is { } contract)
         {
-            if (!aggregates[type.Name].Methods.TryGetValue(name.Text, out var method))
-                continue;
-            CheckAccess(name, "Method", method.Visibility, type, receiver.Type.Aggregate, scope.Routine.Owner);
-            var span = BoundSpan.From(name);
+            if (!contract.Methods.TryGetValue(name.Text, out var signature))
+                throw Error(name, $"Type '{contract.Name}' has no method '{name.Text}'.");
+            return new BoundCall(signature, receiver, BindKernArguments(signature, call.Arguments, span, scope, depth), span);
+        }
+
+        if (FindMethod(receiver.Type.Aggregate, name.Text) is { } method)
+        {
+            CheckAccess(name, "Method", method.Visibility, method.Owner!, receiver.Type.Aggregate, scope.Routine.Owner);
             return new BoundCall(method, receiver, BindKernArguments(method, call.Arguments, span, scope, depth), span);
         }
 
@@ -568,6 +654,16 @@ public sealed class KernBinder
         return BindClrCall(call, name.Text, ClrReceiverType(receiver.Type), receiver, scope, depth);
     }
 
+    private BoundRoutine? FindMethod(BoundAggregate? type, string name)
+    {
+        for (; type is not null; type = type.BaseClass)
+        {
+            if (aggregates[type.Name].Methods.TryGetValue(name, out var method))
+                return method;
+        }
+        return null;
+    }
+
     private BoundExpression[] BindKernArguments(BoundRoutine routine, IReadOnlyList<ExpressionSyntax> arguments,
         BoundSpan site, RoutineScope scope, int depth)
     {
@@ -575,7 +671,8 @@ public sealed class KernBinder
         if (arguments.Count != parameters.Count)
         {
             var detail = parameters.Count == 0 ? "takes no arguments" : $"expects {parameters.Count} argument(s), got {arguments.Count}";
-            var target = routine.Owner is null ? $"Function '{routine.Name}'"
+            var target = routine.Interface is { } contract ? $"Method '{contract.Name}.{routine.Name}'"
+                : routine.Owner is null ? $"Function '{routine.Name}'"
                 : routine.IsConstructor ? $"Constructor for '{routine.Owner.Name}'" : $"Method '{routine.Owner.Name}.{routine.Name}'";
             throw Error(site, $"{target} {detail}.");
         }
@@ -590,7 +687,7 @@ public sealed class KernBinder
             var value = BindExpression(argument, scope, depth + 1, int32Literals: parameter.Type.Primitive == PrimitiveTypeCode.Int32);
             if (!IsAssignable(parameter.Type, value.Type))
                 throw Error(argument.Token, $"Argument '{parameter.Name}' requires {parameter.Type}, found {value.Type}.");
-            bound[i] = value;
+            bound[i] = ConvertAssignable(parameter.Type, value);
         }
         return bound;
     }
@@ -762,7 +859,7 @@ public sealed class KernBinder
         type.Primitive is PrimitiveTypeCode.Int32 or PrimitiveTypeCode.Int64 or PrimitiveTypeCode.Double;
 
     private static PrimitiveTypeCode ClrArgument(KernType value, Token site) =>
-        value.Aggregate is null && value.Enum is null && value.ArrayDepth == 0 ? value.Primitive
+        value.Aggregate is null && value.Enum is null && value.Interface is null && value.ArrayDepth == 0 ? value.Primitive
             : throw Error(site, $"Kern type '{value}' cannot be passed as a .NET argument.");
 
     private static BoundVariable FindVariable(Token name, RoutineScope scope) =>
@@ -776,6 +873,8 @@ public sealed class KernBinder
             return new KernType(default, type.Type);
         if (!name.IsQualified && enums.TryGetValue(name.First.Text, out var enumType))
             return new KernType(default, Enum: enumType);
+        if (!name.IsQualified && interfaces.TryGetValue(name.First.Text, out var interfaceType))
+            return new KernType(default, Interface: interfaceType);
 
         return new KernType((name.IsQualified ? null : name.First.Text) switch
         {
@@ -816,14 +915,29 @@ public sealed class KernBinder
 
     private static Type ClrReceiverType(KernType type) => type.Aggregate is not null ? typeof(object) : type.ClrPrimitive;
 
-    private static void RequireType(Token name, KernType expected, KernType actual, string subject)
+    private static BoundExpression RequireType(Token name, KernType expected, BoundExpression actual, string subject)
     {
-        if (!IsAssignable(expected, actual))
-            throw Error(name, $"{subject} '{name.Text}' requires {expected}, found {actual}.");
+        if (!IsAssignable(expected, actual.Type))
+            throw Error(name, $"{subject} '{name.Text}' requires {expected}, found {actual.Type}.");
+        return ConvertAssignable(expected, actual);
     }
 
     private static bool IsAssignable(KernType expected, KernType actual) =>
-        expected == actual || (expected.Aggregate is { IsStruct: false } target && IsSameOrDerived(actual.Aggregate, target));
+        expected == actual || (expected.Aggregate is { IsStruct: false } target && IsSameOrDerived(actual.Aggregate, target)) ||
+        (expected.Interface is { } contract && Implements(actual.Aggregate, contract));
+
+    private static BoundExpression ConvertAssignable(KernType expected, BoundExpression actual) =>
+        expected.Interface is not null && actual.Type.Aggregate is { IsStruct: true } ? new BoundBox(actual, expected) : actual;
+
+    private static bool Implements(BoundAggregate? type, BoundInterface contract)
+    {
+        for (; type is not null; type = type.BaseClass)
+        {
+            if (type.Interfaces.Contains(contract))
+                return true;
+        }
+        return false;
+    }
 
     private static bool IsSameOrDerived(BoundAggregate? type, BoundAggregate target)
     {

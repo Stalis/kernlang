@@ -9,6 +9,7 @@ public sealed class KernIlEmitter : IlEmitter
     private readonly Dictionary<BoundRoutine, MethodDefinitionHandle> methods = new();
     private readonly Dictionary<BoundAggregate, TypeDefinitionHandle> types = new();
     private readonly Dictionary<BoundEnum, TypeDefinitionHandle> enumTypes = new();
+    private readonly Dictionary<BoundInterface, TypeDefinitionHandle> interfaceTypes = new();
     private readonly Dictionary<BoundField, FieldDefinitionHandle> fields = new();
     private readonly Dictionary<MethodInfo, MemberReferenceHandle> methodReferences = new();
 
@@ -35,6 +36,14 @@ public sealed class KernIlEmitter : IlEmitter
         foreach (var type in program.Enums)
             enumTypes.Add(type, GetNextTypeDefinition(types.Count + enumTypes.Count));
 
+        var firstInterfaceMethod = nextMethod;
+        foreach (var contract in program.Interfaces)
+        {
+            interfaceTypes.Add(contract, GetNextTypeDefinition(types.Count + enumTypes.Count + interfaceTypes.Count));
+            foreach (var method in contract.Methods.Values)
+                methods.Add(method, MetadataTokens.MethodDefinitionHandle(nextMethod++));
+        }
+
         var firstField = 1;
         foreach (var type in program.Aggregates)
         {
@@ -59,9 +68,26 @@ public sealed class KernIlEmitter : IlEmitter
 
         foreach (var type in program.Enums)
         {
-            DefineEnum(type.Name, enumTypes[type], MetadataTokens.MethodDefinitionHandle(nextMethod),
+            DefineEnum(type.Name, enumTypes[type], MetadataTokens.MethodDefinitionHandle(firstInterfaceMethod),
                 MetadataTokens.FieldDefinitionHandle(firstField), type.Members);
             firstField += 1 + type.Members.Count;
+        }
+        var interfaceMethodRow = firstInterfaceMethod;
+        foreach (var contract in program.Interfaces)
+        {
+            DefineInterface(contract.Name, MetadataTokens.MethodDefinitionHandle(interfaceMethodRow),
+                MetadataTokens.FieldDefinitionHandle(firstField));
+            interfaceMethodRow += contract.Methods.Count;
+        }
+        foreach (var type in program.Aggregates)
+        {
+            if (type.Interfaces.Count == 1)
+                ImplementInterface(types[type], interfaceTypes[type.Interfaces[0]]);
+            else if (type.Interfaces.Count > 1)
+            {
+                foreach (var contract in type.Interfaces.OrderBy(contract => MetadataTokens.GetRowNumber(interfaceTypes[contract])))
+                    ImplementInterface(types[type], interfaceTypes[contract]);
+            }
         }
 
         foreach (var function in program.Functions)
@@ -71,6 +97,11 @@ public sealed class KernIlEmitter : IlEmitter
             EmitRoutine(type.Constructor);
             foreach (var method in type.Methods)
                 EmitRoutine(method);
+        }
+        foreach (var contract in program.Interfaces)
+        {
+            foreach (var method in contract.Methods.Values)
+                DefineInterfaceMethod(method.Name, GetParameters(method), method.Result.IsVoid ? null : ToSlot(method.Result));
         }
 
         return BuildExecutable(methods[program.EntryPoint]);
@@ -83,12 +114,7 @@ public sealed class KernIlEmitter : IlEmitter
         foreach (var variable in routine.Locals)
             locals.Add(ToSlot(variable.Type));
 
-        ParameterSlot[] parameters = routine.Parameters.Count == 0 ? [] : new ParameterSlot[routine.Parameters.Count];
-        for (var i = 0; i < parameters.Length; i++)
-        {
-            var parameter = routine.Parameters[i];
-            parameters[i] = new ParameterSlot(parameter.Name, ToSlot(parameter.Type));
-        }
+        var parameters = GetParameters(routine);
 
         var maxStack = 0;
         if (routine.IsConstructor)
@@ -132,8 +158,21 @@ public sealed class KernIlEmitter : IlEmitter
         if (routine.IsConstructor)
             attributes |= MethodAttributes.SpecialName | MethodAttributes.RTSpecialName;
         attributes |= routine.Owner is null ? MethodAttributes.Static : MethodAttributes.HideBySig;
+        if (routine.ImplementsInterfaceMethod)
+            attributes |= MethodAttributes.Virtual | MethodAttributes.Final | MethodAttributes.NewSlot;
 
         DefineMethod(routine.Name, il, maxStack, locals, attributes, parameters, result);
+    }
+
+    private ParameterSlot[] GetParameters(BoundRoutine routine)
+    {
+        ParameterSlot[] parameters = routine.Parameters.Count == 0 ? [] : new ParameterSlot[routine.Parameters.Count];
+        for (var i = 0; i < parameters.Length; i++)
+        {
+            var parameter = routine.Parameters[i];
+            parameters[i] = new ParameterSlot(parameter.Name, ToSlot(parameter.Type));
+        }
+        return parameters;
     }
 
     private readonly record struct LoopLabels(LabelHandle Check, LabelHandle Exit, int ProtectedDepth);
@@ -361,6 +400,11 @@ public sealed class KernIlEmitter : IlEmitter
                 else
                     CallVirtual(il, methods[call.Method]);
                 return Math.Max(callStack, call.Type.IsVoid ? 0 : 1);
+            case BoundBox boxed:
+                var boxStack = EmitExpression(il, boxed.Value, locals);
+                il.OpCode(ILOpCode.Box);
+                il.Token(GetTypeToken(boxed.Value.Type));
+                return boxStack;
             case BoundClrCall clrCall:
                 return EmitClrCall(il, clrCall, locals);
             default:
@@ -571,6 +615,7 @@ public sealed class KernIlEmitter : IlEmitter
             ? new SlotType(default, types[aggregate], aggregate.IsStruct, type.ArrayDepth)
             : leaf.Enum is { } enumType
                 ? new SlotType(default, enumTypes[enumType], IsValueType: true, ArrayDepth: type.ArrayDepth)
+                : leaf.Interface is { } contract ? new SlotType(default, interfaceTypes[contract], ArrayDepth: type.ArrayDepth)
                 : new SlotType(leaf.Primitive, default, ArrayDepth: type.ArrayDepth);
     }
 }

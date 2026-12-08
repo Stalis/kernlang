@@ -10,6 +10,7 @@ public sealed class KernParser(ITokenStream tokens) : Parser(tokens)
         var functions = new List<FunctionSyntax>();
         var aggregates = new List<AggregateSyntax>();
         var enums = new List<EnumSyntax>();
+        var interfaces = new List<InterfaceSyntax>();
         while (!IsEnd)
         {
             if (TryRead(TokenKind.Keyword, "class"))
@@ -18,11 +19,13 @@ public sealed class KernParser(ITokenStream tokens) : Parser(tokens)
                 aggregates.Add(ParseAggregate(isStruct: true));
             else if (TryRead(TokenKind.Keyword, "enum"))
                 enums.Add(ParseEnum());
+            else if (TryRead(TokenKind.Keyword, "interface"))
+                interfaces.Add(ParseInterface());
             else
                 functions.Add(ParseFunction());
         }
 
-        return new CompilationUnitSyntax(functions, aggregates, enums);
+        return new CompilationUnitSyntax(functions, aggregates, enums, interfaces);
     }
 
     private FunctionSyntax ParseFunction()
@@ -37,7 +40,13 @@ public sealed class KernParser(ITokenStream tokens) : Parser(tokens)
     private AggregateSyntax ParseAggregate(bool isStruct)
     {
         var name = Expect(TokenKind.Identifier);
-        Token? baseName = TryRead(TokenKind.Colon) ? Expect(TokenKind.Identifier) : null;
+        var bases = new List<Token>();
+        if (TryRead(TokenKind.Colon))
+        {
+            do
+                bases.Add(Expect(TokenKind.Identifier));
+            while (TryRead(TokenKind.Comma));
+        }
         Expect(TokenKind.LeftBrace, "{");
         var fields = new List<FieldSyntax>();
         var methods = new List<MethodSyntax>();
@@ -70,7 +79,24 @@ public sealed class KernParser(ITokenStream tokens) : Parser(tokens)
             }
         }
 
-        return new AggregateSyntax(name, isStruct, baseName, fields, constructor, methods);
+        return new AggregateSyntax(name, isStruct, bases, fields, constructor, methods);
+    }
+
+    private InterfaceSyntax ParseInterface()
+    {
+        var name = Expect(TokenKind.Identifier);
+        Expect(TokenKind.LeftBrace, "{");
+        var methods = new List<InterfaceMethodSyntax>();
+        while (!TryRead(TokenKind.RightBrace))
+        {
+            Expect(TokenKind.Keyword, "fn");
+            var method = Expect(TokenKind.Identifier);
+            var parameters = ParseParameters();
+            TypeSyntax? result = TryRead(TokenKind.Colon) ? ParseType() : null;
+            Expect(TokenKind.Semicolon, ";");
+            methods.Add(new InterfaceMethodSyntax(method, parameters, result));
+        }
+        return new InterfaceSyntax(name, methods);
     }
 
     private EnumSyntax ParseEnum()
@@ -388,13 +414,15 @@ public sealed class KernParser(ITokenStream tokens) : Parser(tokens)
 }
 
 public sealed record CompilationUnitSyntax(IReadOnlyList<FunctionSyntax> Functions, IReadOnlyList<AggregateSyntax> Aggregates,
-    IReadOnlyList<EnumSyntax> Enums);
+    IReadOnlyList<EnumSyntax> Enums, IReadOnlyList<InterfaceSyntax> Interfaces);
 public sealed record FunctionSyntax(Token Name, IReadOnlyList<ParameterSyntax> Parameters, TypeSyntax? ReturnType,
     IReadOnlyList<StatementSyntax> Body);
-public sealed record AggregateSyntax(Token Name, bool IsStruct, Token? BaseName, IReadOnlyList<FieldSyntax> Fields, ConstructorSyntax? Constructor,
+public sealed record AggregateSyntax(Token Name, bool IsStruct, IReadOnlyList<Token> Bases, IReadOnlyList<FieldSyntax> Fields, ConstructorSyntax? Constructor,
     IReadOnlyList<MethodSyntax> Methods);
 public sealed record EnumSyntax(Token Name, IReadOnlyList<EnumMemberSyntax> Members);
 public sealed record EnumMemberSyntax(Token Name, Token? Value, bool Negative);
+public sealed record InterfaceSyntax(Token Name, IReadOnlyList<InterfaceMethodSyntax> Methods);
+public sealed record InterfaceMethodSyntax(Token Name, IReadOnlyList<ParameterSyntax> Parameters, TypeSyntax? ReturnType);
 public sealed record MethodSyntax(Token Name, IReadOnlyList<ParameterSyntax> Parameters, TypeSyntax? ReturnType,
     MemberVisibility Visibility, IReadOnlyList<StatementSyntax> Body);
 public sealed record ConstructorSyntax(IReadOnlyList<ParameterSyntax> Parameters, BaseInitializerSyntax? BaseInitializer,

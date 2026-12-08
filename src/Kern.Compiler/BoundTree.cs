@@ -13,12 +13,15 @@ public readonly record struct KernType
     private readonly PrimitiveTypeCode primitive;
     private readonly BoundAggregate? aggregate;
     private readonly BoundEnum? enumType;
+    private readonly BoundInterface? interfaceType;
 
-    public KernType(PrimitiveTypeCode primitive, BoundAggregate? aggregate = null, BoundEnum? Enum = null)
+    public KernType(PrimitiveTypeCode primitive, BoundAggregate? aggregate = null, BoundEnum? Enum = null,
+        BoundInterface? Interface = null)
     {
         this.primitive = primitive;
         this.aggregate = aggregate;
         enumType = Enum;
+        interfaceType = Interface;
     }
 
     public static readonly KernType Void = new(PrimitiveTypeCode.Void);
@@ -27,6 +30,7 @@ public readonly record struct KernType
     public PrimitiveTypeCode Primitive => ArrayDepth == 0 ? primitive : default;
     public BoundAggregate? Aggregate => ArrayDepth == 0 ? aggregate : null;
     public BoundEnum? Enum => ArrayDepth == 0 ? enumType : null;
+    public BoundInterface? Interface => ArrayDepth == 0 ? interfaceType : null;
     public bool IsVoid => this == Void;
 
     internal KernType LeafType => this with { ArrayDepth = 0 };
@@ -46,13 +50,13 @@ public readonly record struct KernType
 
     public override string ToString()
     {
-        var name = aggregate?.Name ?? enumType?.Name ?? primitive.ToString();
+        var name = aggregate?.Name ?? enumType?.Name ?? interfaceType?.Name ?? primitive.ToString();
         return ArrayDepth == 0 ? name : name + string.Concat(Enumerable.Repeat("[]", ArrayDepth));
     }
 }
 
 public sealed record BoundProgram(BoundRoutine EntryPoint, IReadOnlyList<BoundRoutine> Functions, IReadOnlyList<BoundAggregate> Aggregates,
-    IReadOnlyList<BoundEnum> Enums);
+    IReadOnlyList<BoundEnum> Enums, IReadOnlyList<BoundInterface> Interfaces);
 
 public sealed class BoundAggregate(string name, BoundSpan span, bool isStruct)
 {
@@ -60,6 +64,7 @@ public sealed class BoundAggregate(string name, BoundSpan span, bool isStruct)
     public BoundSpan Span { get; } = span;
     public bool IsStruct { get; } = isStruct;
     public BoundAggregate? BaseClass { get; internal set; }
+    public IReadOnlyList<BoundInterface> Interfaces { get; internal set; } = [];
     public BoundRoutine Constructor { get; internal set; } = null!;
     public IReadOnlyList<BoundField> Fields { get; internal set; } = [];
     public IReadOnlyList<BoundRoutine> Methods { get; internal set; } = [];
@@ -69,6 +74,12 @@ public sealed class BoundEnum(string name, IReadOnlyDictionary<string, int> memb
 {
     public string Name { get; } = name;
     public IReadOnlyDictionary<string, int> Members { get; } = members;
+}
+
+public sealed class BoundInterface(string name)
+{
+    public string Name { get; } = name;
+    public IReadOnlyDictionary<string, BoundRoutine> Methods { get; internal set; } = null!;
 }
 
 public sealed class BoundField(string name, KernType type, MemberVisibility visibility, BoundSpan span)
@@ -84,6 +95,8 @@ public sealed class BoundRoutine(string name, BoundAggregate? owner, IReadOnlyLi
 {
     public string Name { get; } = name;
     public BoundAggregate? Owner { get; } = owner;
+    public BoundInterface? Interface { get; internal init; }
+    internal bool ImplementsInterfaceMethod { get; set; }
     public IReadOnlyList<BoundVariable> Parameters { get; } = parameters;
     public KernType Result { get; } = result;
     public MemberVisibility Visibility { get; } = visibility;
@@ -188,5 +201,6 @@ public sealed record BoundNew(BoundAggregate Aggregate, IReadOnlyList<BoundExpre
     : BoundExpression(new KernType(default, Aggregate), Span);
 public sealed record BoundCall(BoundRoutine Method, BoundExpression? Receiver, IReadOnlyList<BoundExpression> Arguments, BoundSpan Span)
     : BoundExpression(Method.Result, Span);
+public sealed record BoundBox(BoundExpression Value, KernType Type) : BoundExpression(Type, Value.Span);
 public sealed record BoundClrCall(MethodInfo Method, Type ReceiverType, BoundExpression? Receiver,
     IReadOnlyList<BoundExpression> Arguments, KernType Type, BoundSpan Span) : BoundExpression(Type, Span);
