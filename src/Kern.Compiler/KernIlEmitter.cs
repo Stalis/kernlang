@@ -158,8 +158,14 @@ public sealed class KernIlEmitter : IlEmitter
         if (routine.IsConstructor)
             attributes |= MethodAttributes.SpecialName | MethodAttributes.RTSpecialName;
         attributes |= routine.Owner is null ? MethodAttributes.Static : MethodAttributes.HideBySig;
-        if (routine.ImplementsInterfaceMethod)
-            attributes |= MethodAttributes.Virtual | MethodAttributes.Final | MethodAttributes.NewSlot;
+        attributes |= routine.Dispatch switch
+        {
+            MethodDispatch.Virtual => MethodAttributes.Virtual | MethodAttributes.NewSlot,
+            MethodDispatch.Override => MethodAttributes.Virtual,
+            // An implicit interface implementation needs a CLR slot without becoming overridable in Kern.
+            _ when routine.ImplementsInterfaceMethod => MethodAttributes.Virtual | MethodAttributes.NewSlot | MethodAttributes.Final,
+            _ => 0,
+        };
 
         DefineMethod(routine.Name, il, maxStack, locals, attributes, parameters, result);
     }

@@ -74,7 +74,10 @@ public sealed class KernBinder
             BindMembers(aggregate);
         ValidateStructLayouts(declaredAggregates);
         foreach (var type in declaredAggregates)
+        {
+            ValidateOverrides(type);
             ValidateImplementations(type);
+        }
 
         for (var i = 0; i < declaredFunctions.Length; i++)
             BindBody(declaredFunctions[i], syntax.Functions[i].Body);
@@ -132,6 +135,21 @@ public sealed class KernBinder
             }
         }
         type.Interfaces = contracts ?? [];
+    }
+
+    private void ValidateOverrides(BoundAggregate type)
+    {
+        foreach (var method in type.Methods)
+        {
+            if (method.Dispatch != MethodDispatch.Override)
+                continue;
+
+            var inherited = FindMethod(type.BaseClass, method.Name);
+            if (inherited is null || inherited.Dispatch == MethodDispatch.NonVirtual)
+                throw Error(method.Span, $"Method '{type.Name}.{method.Name}' has no virtual base method to override.");
+            if (method.Visibility != inherited.Visibility || !SameSignature(method, inherited))
+                throw Error(method.Span, $"Override '{type.Name}.{method.Name}' must keep the signature and visibility of '{inherited.Owner!.Name}.{inherited.Name}'.");
+        }
     }
 
     private void ValidateImplementations(BoundAggregate type)
@@ -221,6 +239,11 @@ public sealed class KernBinder
         for (var i = 0; i < methods.Length; i++)
         {
             var method = declaration.Methods[i];
+            if (method.Dispatch != MethodDispatch.NonVirtual && (type.IsStruct || method.Visibility == MemberVisibility.Private))
+            {
+                var modifier = method.Dispatch == MethodDispatch.Virtual ? "virtual" : "override";
+                throw Error(method.Name, $"'{modifier}' requires a public or protected class method.");
+            }
             if (type.IsStruct && method.Visibility == MemberVisibility.Protected)
                 throw Error(method.Name, "A struct method cannot be protected.");
             var name = method.Name.Text;
@@ -228,7 +251,7 @@ public sealed class KernBinder
                 throw Error(method.Name, $"Duplicate method '{type.Name}.{name}'.");
             var result = method.ReturnType is { } annotation ? ResolveType(annotation) : KernType.Void;
             var symbol = new BoundRoutine(name, type, BindParameters(method.Parameters, firstArgument: 1),
-                result, method.Visibility, BoundSpan.From(method.Name));
+                result, method.Visibility, BoundSpan.From(method.Name)) { Dispatch = method.Dispatch };
             scope.Methods.Add(name, symbol);
             methods[i] = symbol;
         }

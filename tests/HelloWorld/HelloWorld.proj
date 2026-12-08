@@ -58,6 +58,9 @@
     <TestCase Include="interfaces">
       <Expected>2;3;12;7;10;5;7;5;5;40</Expected>
     </TestCase>
+    <TestCase Include="virtual-methods">
+      <Expected>31;32;90;43;24;65;26;27</Expected>
+    </TestCase>
     <RejectCase Include="invalid">
       <Source>this is not valid Kern source @?!</Source>
       <Expected>1:1: Expected 'fn', found 'this'.</Expected>

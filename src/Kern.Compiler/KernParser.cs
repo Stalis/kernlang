@@ -55,12 +55,16 @@ public sealed class KernParser(ITokenStream tokens) : Parser(tokens)
         {
             var visibility = TryRead(TokenKind.Keyword, "public") ? MemberVisibility.Public
                 : TryRead(TokenKind.Keyword, "protected") ? MemberVisibility.Protected : MemberVisibility.Private;
+            var dispatch = TryRead(TokenKind.Keyword, "virtual") ? MethodDispatch.Virtual
+                : TryRead(TokenKind.Keyword, "override") ? MethodDispatch.Override : MethodDispatch.NonVirtual;
+            if (dispatch != MethodDispatch.NonVirtual && Peek() is not { Kind: TokenKind.Keyword, Text: "fn" })
+                throw Unexpected("'fn'");
             if (TryRead(TokenKind.Keyword, "fn"))
             {
                 var method = Expect(TokenKind.Identifier);
                 var parameters = ParseParameters();
                 TypeSyntax? result = TryRead(TokenKind.Colon) ? ParseType() : null;
-                methods.Add(new MethodSyntax(method, parameters, result, visibility, ParseBody()));
+                methods.Add(new MethodSyntax(method, parameters, result, visibility, dispatch, ParseBody()));
             }
             else if (visibility != MemberVisibility.Private || Peek() is { Kind: TokenKind.Identifier })
             {
@@ -424,13 +428,14 @@ public sealed record EnumMemberSyntax(Token Name, Token? Value, bool Negative);
 public sealed record InterfaceSyntax(Token Name, IReadOnlyList<InterfaceMethodSyntax> Methods);
 public sealed record InterfaceMethodSyntax(Token Name, IReadOnlyList<ParameterSyntax> Parameters, TypeSyntax? ReturnType);
 public sealed record MethodSyntax(Token Name, IReadOnlyList<ParameterSyntax> Parameters, TypeSyntax? ReturnType,
-    MemberVisibility Visibility, IReadOnlyList<StatementSyntax> Body);
+    MemberVisibility Visibility, MethodDispatch Dispatch, IReadOnlyList<StatementSyntax> Body);
 public sealed record ConstructorSyntax(IReadOnlyList<ParameterSyntax> Parameters, BaseInitializerSyntax? BaseInitializer,
     IReadOnlyList<StatementSyntax> Body);
 public sealed record ParameterSyntax(Token Name, TypeSyntax Type);
 public sealed record BaseInitializerSyntax(Token Keyword, IReadOnlyList<ExpressionSyntax> Arguments);
 public sealed record FieldSyntax(Token Name, TypeSyntax Type, MemberVisibility Visibility);
 public enum MemberVisibility { Private, Protected, Public }
+public enum MethodDispatch { NonVirtual, Virtual, Override }
 
 public abstract record StatementSyntax;
 public sealed record CallStatementSyntax(InvocationSyntax Call) : StatementSyntax;

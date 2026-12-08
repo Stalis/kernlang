@@ -96,6 +96,7 @@ public sealed class BoundRoutine(string name, BoundAggregate? owner, IReadOnlyLi
     public string Name { get; } = name;
     public BoundAggregate? Owner { get; } = owner;
     public BoundInterface? Interface { get; internal init; }
+    public MethodDispatch Dispatch { get; internal init; }
     internal bool ImplementsInterfaceMethod { get; set; }
     public IReadOnlyList<BoundVariable> Parameters { get; } = parameters;
     public KernType Result { get; } = result;

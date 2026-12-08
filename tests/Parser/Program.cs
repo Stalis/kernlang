@@ -251,6 +251,20 @@ ExpectBindingError("interface I {} class A: I, I {} fn main() {}", "1:28: Duplic
 ExpectBindingError("interface I {} fn main() { new I() }", "1:32: Cannot instantiate interface 'I'.");
 Console.WriteLine("CLR interface metadata, dispatch and binding checks passed.");
 
+ExpectBindingError("class A { public override fn f() {} } fn main() {}",
+    "1:30: Method 'A.f' has no virtual base method to override.");
+ExpectBindingError("interface I { fn f(); } class A: I { public fn f() {} } class B: A { public override fn f() {} } fn main() {}",
+    "1:89: Method 'B.f' has no virtual base method to override.");
+ExpectBindingError("class A { public virtual fn f(a: i64): i64 { return a } } class B: A { public override fn f(a: Int32): i64 { return 1 } } fn main() {}",
+    "1:91: Override 'B.f' must keep the signature and visibility of 'A.f'.");
+ExpectBindingError("class A { protected virtual fn f() {} } class B: A { public override fn f() {} } fn main() {}",
+    "1:73: Override 'B.f' must keep the signature and visibility of 'A.f'.");
+ExpectBindingError("class A { virtual fn f() {} } fn main() {}",
+    "1:22: 'virtual' requires a public or protected class method.");
+ExpectBindingError("struct S { public virtual fn f() {} } fn main() {}",
+    "1:30: 'virtual' requires a public or protected class method.");
+Console.WriteLine("Virtual override binding checks passed.");
+
 static void ExpectInvocationError<T>(System.Reflection.MethodInfo method, object?[] arguments) where T : Exception
 {
     try

@@ -1,0 +1,43 @@
+interface Reader { fn read(offset: i64): i64; }
+
+class Leaf: Middle {
+    public override fn read(offset: i64): i64 { return offset + 30 }
+    protected override fn hook(): i64 { return 90 }
+}
+class Base: Reader {
+    public virtual fn read(offset: i64): i64 { return offset + 10 }
+    protected virtual fn hook(): i64 { return 70 }
+    public fn runHook(): i64 { return self.hook() }
+}
+class Middle: Base {
+    public override fn read(offset: i64): i64 { return offset + 20 }
+}
+class Hidden: Middle {
+    public fn read(offset: i64): i64 { return offset + 40 }
+}
+class NewSlot: Middle {
+    public virtual fn read(offset: i64): i64 { return offset + 50 }
+}
+class NewSlotLeaf: NewSlot {
+    public override fn read(offset: i64): i64 { return offset + 60 }
+}
+
+fn main() {
+    var root: Base = new Leaf()
+    print(root.read(1))
+    var contract: Reader = root
+    print(contract.read(2))
+    print(root.runHook())
+
+    var hidden = new Hidden()
+    print(hidden.read(3))
+    root = hidden
+    print(root.read(4))
+
+    var slot: NewSlot = new NewSlotLeaf()
+    print(slot.read(5))
+    root = slot
+    print(root.read(6))
+    contract = slot
+    print(contract.read(7))
+}
