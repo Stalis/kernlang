@@ -10,6 +10,7 @@ public abstract class IlEmitter
     private readonly MetadataBuilder metadata = new();
     private readonly Dictionary<Assembly, AssemblyReferenceHandle> assemblyReferences = new();
     private readonly Dictionary<Type, TypeReferenceHandle> typeReferences = new();
+    private readonly Dictionary<SlotType, TypeSpecificationHandle> arrayReferences = new();
     private readonly BlobBuilder bodies = new();
     private readonly MethodBodyStreamEncoder bodyEncoder;
     private readonly BlobHandle voidSignature;
@@ -77,7 +78,7 @@ public abstract class IlEmitter
         il.Call(objectConstructor);
     }
 
-    private TypeReferenceHandle ReferenceType(Type type)
+    protected TypeReferenceHandle ReferenceType(Type type)
     {
         if (typeReferences.TryGetValue(type, out var typeReference))
             return typeReference;
@@ -113,8 +114,21 @@ public abstract class IlEmitter
 
     protected void LoadString(InstructionEncoder il, string value) => il.LoadString(metadata.GetOrAddUserString(value));
 
-    protected readonly record struct SlotType(PrimitiveTypeCode Primitive, TypeDefinitionHandle Definition, bool IsValueType = false);
+    protected readonly record struct SlotType(PrimitiveTypeCode Primitive, TypeDefinitionHandle Definition, bool IsValueType = false,
+        int ArrayDepth = 0);
     protected readonly record struct ParameterSlot(string Name, SlotType Type);
+
+    protected TypeSpecificationHandle ReferenceArrayType(SlotType type)
+    {
+        if (!arrayReferences.TryGetValue(type, out var reference))
+        {
+            var signature = new BlobBuilder();
+            EncodeSlot(new BlobEncoder(signature).TypeSpecificationSignature(), type);
+            reference = metadata.AddTypeSpecification(metadata.GetOrAddBlob(signature));
+            arrayReferences.Add(type, reference);
+        }
+        return reference;
+    }
 
     protected void DefineMethod(string name, InstructionEncoder il, int maxStack, IReadOnlyList<SlotType> locals,
         MethodAttributes attributes, IReadOnlyList<ParameterSlot> parameters, SlotType? result)
@@ -142,6 +156,8 @@ public abstract class IlEmitter
 
     private static void EncodeSlot(SignatureTypeEncoder encoder, SlotType type)
     {
+        for (var i = 0; i < type.ArrayDepth; i++)
+            encoder = encoder.SZArray();
         if (type.Definition.IsNil)
             encoder.PrimitiveType(type.Primitive);
         else

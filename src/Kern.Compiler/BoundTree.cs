@@ -8,12 +8,47 @@ public readonly record struct BoundSpan(SourcePosition Start, int Length)
     internal static BoundSpan From(Token token) => new(token.Position, token.Text.Length);
 }
 
-public readonly record struct KernType(PrimitiveTypeCode Primitive, BoundAggregate? Aggregate = null, BoundEnum? Enum = null)
+public readonly record struct KernType
 {
+    private readonly PrimitiveTypeCode primitive;
+    private readonly BoundAggregate? aggregate;
+    private readonly BoundEnum? enumType;
+
+    public KernType(PrimitiveTypeCode primitive, BoundAggregate? aggregate = null, BoundEnum? Enum = null)
+    {
+        this.primitive = primitive;
+        this.aggregate = aggregate;
+        enumType = Enum;
+    }
+
     public static readonly KernType Void = new(PrimitiveTypeCode.Void);
     public static readonly KernType Boolean = new(PrimitiveTypeCode.Boolean);
+    public int ArrayDepth { get; private init; }
+    public PrimitiveTypeCode Primitive => ArrayDepth == 0 ? primitive : default;
+    public BoundAggregate? Aggregate => ArrayDepth == 0 ? aggregate : null;
+    public BoundEnum? Enum => ArrayDepth == 0 ? enumType : null;
     public bool IsVoid => this == Void;
-    public override string ToString() => Aggregate?.Name ?? Enum?.Name ?? Primitive.ToString();
+
+    internal KernType LeafType => this with { ArrayDepth = 0 };
+    internal KernType ElementType => this with { ArrayDepth = ArrayDepth - 1 };
+    internal KernType WithArrayDepth(int depth) => this with { ArrayDepth = depth };
+
+    internal Type ClrPrimitive => Primitive switch
+    {
+        PrimitiveTypeCode.Boolean => typeof(bool),
+        PrimitiveTypeCode.Char => typeof(char),
+        PrimitiveTypeCode.Int32 => typeof(int),
+        PrimitiveTypeCode.Int64 => typeof(long),
+        PrimitiveTypeCode.Double => typeof(double),
+        PrimitiveTypeCode.String => typeof(string),
+        _ => throw new InvalidOperationException("Unsupported CLR primitive type."),
+    };
+
+    public override string ToString()
+    {
+        var name = aggregate?.Name ?? enumType?.Name ?? primitive.ToString();
+        return ArrayDepth == 0 ? name : name + string.Concat(Enumerable.Repeat("[]", ArrayDepth));
+    }
 }
 
 public sealed record BoundProgram(BoundRoutine EntryPoint, IReadOnlyList<BoundRoutine> Functions, IReadOnlyList<BoundAggregate> Aggregates,
@@ -125,11 +160,16 @@ public abstract record BoundPlace(KernType Type, BoundSpan Span) : BoundExpressi
                 return true;
             expression = field.Receiver;
         }
-        return expression is BoundSelf or BoundVariablePlace { Variable.IsParameter: false };
+        return expression is BoundSelf or BoundIndex or BoundVariablePlace { Variable.IsParameter: false };
     }
 }
 public sealed record BoundVariablePlace(BoundVariable Variable, BoundSpan Span) : BoundPlace(Variable.Type, Span);
 public sealed record BoundFieldPlace(BoundExpression Receiver, BoundField Field, BoundSpan Span) : BoundPlace(Field.Type, Span);
+public sealed record BoundIndex(BoundExpression Receiver, BoundExpression Index, BoundSpan Span)
+    : BoundPlace(Receiver.Type.ElementType, Span);
+public sealed record BoundNewArray(KernType Type, BoundExpression Length, BoundSpan Span) : BoundExpression(Type, Span);
+public sealed record BoundArrayLength(BoundExpression Receiver, BoundSpan Span)
+    : BoundExpression(new KernType(PrimitiveTypeCode.Int64), Span);
 public sealed record BoundSelf(KernType Type, BoundSpan Span) : BoundExpression(Type, Span);
 public sealed record BoundInteger(long Value, KernType Type, BoundSpan Span) : BoundExpression(Type, Span);
 public sealed record BoundReal(double Value, BoundSpan Span) : BoundExpression(new KernType(PrimitiveTypeCode.Double), Span);

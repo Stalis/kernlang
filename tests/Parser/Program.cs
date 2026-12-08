@@ -22,7 +22,7 @@ Equal(0, Parse("// empty").Functions.Count);
 
 var body = Parse("fn main() { var n: i64 = 2 + 3 * 4; n = -(n - 1) }").Functions.Single().Body;
 var declaration = (VariableSyntax)body[0];
-Equal("i64", declaration.Type?.First.Text);
+Equal("i64", declaration.Type?.Name.First.Text);
 var sum = (BinarySyntax)declaration.Initializer;
 Equal("+", sum.Token.Text);
 Equal("2", sum.Left.Token.Text);
@@ -39,7 +39,7 @@ var qualified = Parse("""
         print(target.Value)
     }
     """).Functions.Single().Body;
-var type = ((VariableSyntax)qualified[0]).Type!;
+var type = ((VariableSyntax)qualified[0]).Type!.Value.Name;
 Equal("System", type.First.Text);
 Equal("String", type.Suffix.Single().Text);
 var write = (CallSyntax)((CallStatementSyntax)qualified[1]).Call;
@@ -200,6 +200,40 @@ Equal(int.MinValue + 1, tagType.GetField("Next")!.GetRawConstantValue());
 Equal(int.MinValue + 1, tagType.GetField("Alias")!.GetRawConstantValue());
 Equal(int.MaxValue, tagType.GetField("Maximum")!.GetRawConstantValue());
 Console.WriteLine("CLR value type metadata checks passed.");
+
+var arrayProgram = KernBinder.Bind(Parse("""
+    fn main() {}
+    fn make(n: Int32): i64[][] { return new i64[n][] }
+    fn read(items: i64[], index: i64): i64 { return items[index] }
+    fn write(items: i64[], index: i64) { items[index] = 42 }
+    """));
+var arrayImage = KernIlEmitter.Emit(arrayProgram, "ArrayTest");
+var arrayMethods = System.Reflection.Assembly.Load(arrayImage.ToArray()).EntryPoint!.DeclaringType!;
+var make = arrayMethods.GetMethod("make")!;
+var readArray = arrayMethods.GetMethod("read")!;
+var writeArray = arrayMethods.GetMethod("write")!;
+Equal(typeof(long[][]), make.ReturnType);
+Equal(2, ((long[][])make.Invoke(null, [2])!).Length);
+Equal(typeof(long[]), readArray.GetParameters()[0].ParameterType);
+ExpectInvocationError<OverflowException>(make, [-1]);
+ExpectInvocationError<IndexOutOfRangeException>(readArray, [Array.Empty<long>(), 0L]);
+ExpectInvocationError<IndexOutOfRangeException>(readArray, [new long[1], -1L]);
+ExpectInvocationError<IndexOutOfRangeException>(writeArray, [new long[1], 1L]);
+ExpectInvocationError<OverflowException>(writeArray, [new long[1], 4294967296L]);
+Console.WriteLine("CLR array signature and bounds checks passed.");
+
+static void ExpectInvocationError<T>(System.Reflection.MethodInfo method, object?[] arguments) where T : Exception
+{
+    try
+    {
+        method.Invoke(null, arguments);
+    }
+    catch (System.Reflection.TargetInvocationException error) when (error.InnerException is T)
+    {
+        return;
+    }
+    throw new InvalidOperationException($"Expected {typeof(T).Name} from {method.Name}.");
+}
 
 static CompilationUnitSyntax Parse(string source)
 {

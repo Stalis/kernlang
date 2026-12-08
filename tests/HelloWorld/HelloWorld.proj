@@ -52,6 +52,9 @@
     <TestCase Include="value-types">
       <Expected>3;11;11;12;11;23;3;0;32;32;32;51;True;True;True</Expected>
     </TestCase>
+    <TestCase Include="arrays">
+      <Expected>0;3;0;index;value;42;7;7;9;Kern;True;True;13;True;6;3;7</Expected>
+    </TestCase>
     <RejectCase Include="invalid">
       <Source>this is not valid Kern source @?!</Source>
       <Expected>1:1: Expected 'fn', found 'this'.</Expected>
@@ -347,6 +350,30 @@
     <RejectCase Include="enum-mismatched-types">
       <Source>enum E { A } enum F { A } fn main() { var item: E = F.A }</Source>
       <Expected>1:43: Variable 'item' requires E, found F.</Expected>
+    </RejectCase>
+    <RejectCase Include="array-length-type">
+      <Source>fn main() { var a = new i64[true] }</Source>
+      <Expected>1:29: Array length requires Int32 or Int64, found Boolean.</Expected>
+    </RejectCase>
+    <RejectCase Include="array-index-type">
+      <Source>fn main() { var a = new i64[1] print(a[false]) }</Source>
+      <Expected>1:40: Array index requires Int32 or Int64, found Boolean.</Expected>
+    </RejectCase>
+    <RejectCase Include="index-on-non-array">
+      <Source>fn main() { var a = 1 print(a[0]) }</Source>
+      <Expected>1:30: Cannot index a value of type Int64.</Expected>
+    </RejectCase>
+    <RejectCase Include="array-element-type">
+      <Source>fn main() { var a = new i64[1] a[0] = true }</Source>
+      <Expected>1:33: Array element requires Int64, found Boolean.</Expected>
+    </RejectCase>
+    <RejectCase Include="array-length-read-only">
+      <Source>fn main() { var a = new i64[1] a.Length = 0 }</Source>
+      <Expected>1:34: Array length is read-only.</Expected>
+    </RejectCase>
+    <RejectCase Include="incompatible-array-types">
+      <Source>fn main() { var a: Int32[] = new i64[1] }</Source>
+      <Expected>1:17: Variable 'a' requires Int32[], found Int64[].</Expected>
     </RejectCase>
   </ItemGroup>
   <Target Name="Test">

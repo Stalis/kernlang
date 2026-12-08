@@ -384,17 +384,22 @@ public sealed class KernBinder
             {
                 var receiver = BindName(name.Name, scope, name.Name.Suffix.Count - 1);
                 site = name.Name.Suffix[^1];
-                target = BindField(receiver, site, scope.Routine.Owner);
+                target = BindFieldTarget(receiver, site, scope);
             }
         }
         else if (assignment.Target is FieldAccessSyntax field)
         {
             site = field.Field;
-            target = BindField(BindExpression(field.Receiver, scope), site, scope.Routine.Owner);
+            target = BindFieldTarget(BindExpression(field.Receiver, scope), site, scope);
+        }
+        else if (assignment.Target is IndexSyntax index)
+        {
+            site = index.Opening;
+            target = BindIndex(index, scope, 0);
         }
         else
         {
-            throw Error(assignment.Target.Token, "Expected a variable or field as assignment target.");
+            throw Error(assignment.Target.Token, "Expected a variable, field, or array element as assignment target.");
         }
 
         if (target is BoundFieldPlace { Receiver: var structReceiver } && structReceiver.Type.Aggregate is { IsStruct: true } &&
@@ -402,7 +407,15 @@ public sealed class KernBinder
             throw Error(site, "Cannot assign a field of a temporary or read-only struct.");
 
         var value = BindExpression(assignment.Value, scope, int32Literals: target.Type.Primitive == PrimitiveTypeCode.Int32);
-        RequireType(site, target.Type, value.Type, target is BoundFieldPlace ? "Field" : "Variable");
+        if (target is BoundIndex)
+        {
+            if (!IsAssignable(target.Type, value.Type))
+                throw Error(site, $"Array element requires {target.Type}, found {value.Type}.");
+        }
+        else
+        {
+            RequireType(site, target.Type, value.Type, target is BoundFieldPlace ? "Field" : "Variable");
+        }
         return new BoundAssignment(target, value, target.Span);
     }
 
@@ -436,7 +449,34 @@ public sealed class KernBinder
         }
 
         for (var i = start; i < fieldCount; i++)
-            value = BindField(value, name.Suffix[i], scope.Routine.Owner);
+            value = BindMember(value, name.Suffix[i], scope.Routine.Owner);
+        return value;
+    }
+
+    private BoundExpression BindMember(BoundExpression receiver, Token name, BoundAggregate? owner) =>
+        receiver.Type.ArrayDepth != 0 && name.Text == "Length"
+            ? new BoundArrayLength(receiver, BoundSpan.From(name))
+            : BindField(receiver, name, owner);
+
+    private BoundFieldPlace BindFieldTarget(BoundExpression receiver, Token name, RoutineScope scope) =>
+        receiver.Type.ArrayDepth != 0 && name.Text == "Length"
+            ? throw Error(name, "Array length is read-only.")
+            : BindField(receiver, name, scope.Routine.Owner);
+
+    private BoundIndex BindIndex(IndexSyntax index, RoutineScope scope, int depth)
+    {
+        var receiver = BindExpression(index.Receiver, scope, depth + 1);
+        if (receiver.Type.ArrayDepth == 0)
+            throw Error(index.Opening, $"Cannot index a value of type {receiver.Type}.");
+        var offset = BindArrayInteger(index.Index, scope, depth, "index");
+        return new BoundIndex(receiver, offset, BoundSpan.From(index.Opening));
+    }
+
+    private BoundExpression BindArrayInteger(ExpressionSyntax syntax, RoutineScope scope, int depth, string subject)
+    {
+        var value = BindExpression(syntax, scope, depth + 1);
+        if (value.Type.Primitive is not (PrimitiveTypeCode.Int32 or PrimitiveTypeCode.Int64))
+            throw Error(syntax.Token, $"Array {subject} requires Int32 or Int64, found {value.Type}.");
         return value;
     }
 
@@ -522,7 +562,7 @@ public sealed class KernBinder
             return new BoundCall(method, receiver, BindKernArguments(method, call.Arguments, span, scope, depth), span);
         }
 
-        if (receiver.Type.Aggregate is { IsStruct: true } || receiver.Type.Enum is not null)
+        if (receiver.Type.Aggregate is { IsStruct: true } || receiver.Type.Enum is not null || receiver.Type.ArrayDepth != 0)
             throw Error(name, $"Type '{receiver.Type}' has no method '{name.Text}'.");
 
         return BindClrCall(call, name.Text, ClrReceiverType(receiver.Type), receiver, scope, depth);
@@ -622,7 +662,12 @@ public sealed class KernBinder
             case NameSyntax name:
                 return BindName(name.Name, scope, name.Name.Suffix.Count);
             case FieldAccessSyntax field:
-                return BindField(BindExpression(field.Receiver, scope, depth + 1), field.Field, scope.Routine.Owner);
+                return BindMember(BindExpression(field.Receiver, scope, depth + 1), field.Field, scope.Routine.Owner);
+            case IndexSyntax index:
+                return BindIndex(index, scope, depth);
+            case NewArraySyntax array:
+                var type = ResolveTypeName(array.Element).WithArrayDepth(array.ArrayDepth);
+                return new BoundNewArray(type, BindArrayInteger(array.Length, scope, depth, "length"), span);
             case AtomSyntax:
                 return BindLiteral(token, span, int32Literals);
             case InvocationSyntax call:
@@ -717,13 +762,15 @@ public sealed class KernBinder
         type.Primitive is PrimitiveTypeCode.Int32 or PrimitiveTypeCode.Int64 or PrimitiveTypeCode.Double;
 
     private static PrimitiveTypeCode ClrArgument(KernType value, Token site) =>
-        value.Aggregate is null && value.Enum is null ? value.Primitive
+        value.Aggregate is null && value.Enum is null && value.ArrayDepth == 0 ? value.Primitive
             : throw Error(site, $"Kern type '{value}' cannot be passed as a .NET argument.");
 
     private static BoundVariable FindVariable(Token name, RoutineScope scope) =>
         scope.Names.Find(name.Text) ?? throw Error(name, $"Unknown variable '{name.Text}'.");
 
-    private KernType ResolveType(QualifiedName name)
+    private KernType ResolveType(TypeSyntax type) => ResolveTypeName(type.Name).WithArrayDepth(type.ArrayDepth);
+
+    private KernType ResolveTypeName(QualifiedName name)
     {
         if (!name.IsQualified && aggregates.TryGetValue(name.First.Text, out var type))
             return new KernType(default, type.Type);
@@ -767,16 +814,7 @@ public sealed class KernBinder
         };
     }
 
-    private static Type ClrReceiverType(KernType type) => type.Aggregate is not null ? typeof(object) : type.Primitive switch
-    {
-        PrimitiveTypeCode.Boolean => typeof(bool),
-        PrimitiveTypeCode.Char => typeof(char),
-        PrimitiveTypeCode.Int32 => typeof(int),
-        PrimitiveTypeCode.Int64 => typeof(long),
-        PrimitiveTypeCode.Double => typeof(double),
-        PrimitiveTypeCode.String => typeof(string),
-        _ => throw new ArgumentOutOfRangeException(nameof(type), type, "Unsupported CLR value type."),
-    };
+    private static Type ClrReceiverType(KernType type) => type.Aggregate is not null ? typeof(object) : type.ClrPrimitive;
 
     private static void RequireType(Token name, KernType expected, KernType actual, string subject)
     {

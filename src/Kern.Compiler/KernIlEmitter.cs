@@ -213,6 +213,12 @@ public sealed class KernIlEmitter : IlEmitter
                 il.OpCode(ILOpCode.Stfld);
                 il.Token(fields[field.Field]);
                 return Math.Max(receiverStack, 1 + fieldStack);
+            case BoundAssignment { Target: BoundIndex element } assignment:
+                var indexStack = EmitIndexInputs(il, element, locals);
+                var elementStack = EmitExpression(il, assignment.Value, locals);
+                il.OpCode(ILOpCode.Stelem);
+                il.Token(GetTypeToken(element.Type));
+                return Math.Max(indexStack, 2 + elementStack);
             case BoundExpressionStatement expression:
                 var expressionStack = EmitExpression(il, expression.Expression, locals);
                 if (!expression.Expression.Type.IsVoid)
@@ -298,6 +304,18 @@ public sealed class KernIlEmitter : IlEmitter
                 return 1;
             case BoundFieldPlace field:
                 return EmitField(il, field, locals);
+            case BoundNewArray array:
+                var lengthStack = EmitArrayInteger(il, array.Length, locals);
+                il.OpCode(ILOpCode.Newarr);
+                il.Token(GetTypeToken(array.Type.ElementType));
+                return lengthStack;
+            case BoundIndex element:
+                return EmitIndex(il, element, locals, ILOpCode.Ldelem);
+            case BoundArrayLength length:
+                var arrayStack = EmitExpression(il, length.Receiver, locals);
+                il.OpCode(ILOpCode.Ldlen);
+                il.OpCode(ILOpCode.Conv_i8);
+                return arrayStack;
             case BoundSelf self:
                 il.LoadArgument(0);
                 if (self.Type.Aggregate is { IsStruct: true } valueType)
@@ -393,6 +411,25 @@ public sealed class KernIlEmitter : IlEmitter
         il.OpCode(ILOpCode.Ceq);
     }
 
+    private int EmitArrayInteger(InstructionEncoder il, BoundExpression expression, List<SlotType> locals)
+    {
+        var stack = EmitExpression(il, expression, locals);
+        if (expression.Type.Primitive == PrimitiveTypeCode.Int64)
+            il.OpCode(ILOpCode.Conv_ovf_i4);
+        return stack;
+    }
+
+    private int EmitIndexInputs(InstructionEncoder il, BoundIndex element, List<SlotType> locals) =>
+        Math.Max(EmitExpression(il, element.Receiver, locals), 1 + EmitArrayInteger(il, element.Index, locals));
+
+    private int EmitIndex(InstructionEncoder il, BoundIndex element, List<SlotType> locals, ILOpCode opcode)
+    {
+        var stack = EmitIndexInputs(il, element, locals);
+        il.OpCode(opcode);
+        il.Token(GetTypeToken(element.Type));
+        return stack;
+    }
+
     private int EmitStructReceiver(InstructionEncoder il, BoundExpression receiver, List<SlotType> locals)
     {
         if (BoundPlace.IsWritableStruct(receiver))
@@ -407,6 +444,8 @@ public sealed class KernIlEmitter : IlEmitter
                     return 1;
                 case BoundFieldPlace field:
                     return EmitField(il, field, locals, address: true);
+                case BoundIndex element:
+                    return EmitIndex(il, element, locals, ILOpCode.Ldelema);
             }
         }
 
@@ -515,8 +554,23 @@ public sealed class KernIlEmitter : IlEmitter
             il.LoadLocal(variable.Ordinal);
     }
 
-    private SlotType ToSlot(KernType type) => type.Aggregate is { } aggregate
-        ? new SlotType(default, types[aggregate], aggregate.IsStruct)
-        : type.Enum is { } enumType ? new SlotType(default, enumTypes[enumType], IsValueType: true)
-        : new SlotType(type.Primitive, default);
+    private EntityHandle GetTypeToken(KernType type)
+    {
+        var slot = ToSlot(type);
+        if (slot.ArrayDepth > 0)
+            return ReferenceArrayType(slot);
+        if (!slot.Definition.IsNil)
+            return slot.Definition;
+        return ReferenceType(type.ClrPrimitive);
+    }
+
+    private SlotType ToSlot(KernType type)
+    {
+        var leaf = type.LeafType;
+        return leaf.Aggregate is { } aggregate
+            ? new SlotType(default, types[aggregate], aggregate.IsStruct, type.ArrayDepth)
+            : leaf.Enum is { } enumType
+                ? new SlotType(default, enumTypes[enumType], IsValueType: true, ArrayDepth: type.ArrayDepth)
+                : new SlotType(leaf.Primitive, default, ArrayDepth: type.ArrayDepth);
+    }
 }

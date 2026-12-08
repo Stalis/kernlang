@@ -1,0 +1,63 @@
+class Item { public code: i64 }
+class Child: Item {}
+struct Point {
+    public x: i64
+    public fn bump() { self.x = self.x + 1 }
+}
+enum State { Off, On }
+struct Buffer { public rows: i64[][] }
+
+fn main() {
+    print(new i64[0].Length)
+    var size = 2
+    var values: i64[] = new i64[size + 1]
+    print(values.Length)
+    print(values[0])
+    values[trace("index", 0)] = trace("value", 42)
+    print(values[0])
+    var alias = setFirst(values)
+    print(alias[0])
+    print(values[0])
+
+    var ints = new System.Int32[1]
+    var offset: Int32 = 0
+    ints[offset] = 9
+    print(ints[offset])
+    var names = new string[1]
+    names[0] = "Kern"
+    print(names[0])
+    var flags = new bool[1]
+    flags[0] = true
+    print(flags[0])
+    var numbers = new f64[1]
+    numbers[0] = 1.5
+    print(numbers[0] == 1.5)
+
+    var objects = new Item[1]
+    objects[0] = new Child()
+    objects[0].code = 13
+    print(objects[0].code)
+    var states = new State[1]
+    states[0] = State.On
+    print(states[0] == State.On)
+    var points = new Point[1]
+    points[0].x = 5
+    points[0].bump()
+    print(points[0].x)
+
+    var buffer = new Buffer()
+    buffer.rows = new i64[2][]
+    buffer.rows[0] = values
+    print(buffer.rows[0].Length)
+    print(buffer.rows[0][0])
+}
+
+fn setFirst(items: i64[]): i64[] {
+    items[0] = 7
+    return items
+}
+
+fn trace(label: string, value: i64): i64 {
+    print(label)
+    return value
+}

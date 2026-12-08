@@ -3,6 +3,7 @@ namespace Kern.Compiler;
 public sealed class KernParser(ITokenStream tokens) : Parser(tokens)
 {
     private const int MaxBlockDepth = 256;
+    private const int MaxArrayDepth = 32;
 
     public CompilationUnitSyntax Parse()
     {
@@ -29,7 +30,7 @@ public sealed class KernParser(ITokenStream tokens) : Parser(tokens)
         Expect(TokenKind.Keyword, "fn");
         var name = Expect(TokenKind.Identifier);
         var parameters = ParseParameters();
-        var result = TryRead(TokenKind.Colon) ? ParseName(Expect(TokenKind.Identifier)) : null;
+        TypeSyntax? result = TryRead(TokenKind.Colon) ? ParseType() : null;
         return new FunctionSyntax(name, parameters, result, ParseBody());
     }
 
@@ -49,14 +50,14 @@ public sealed class KernParser(ITokenStream tokens) : Parser(tokens)
             {
                 var method = Expect(TokenKind.Identifier);
                 var parameters = ParseParameters();
-                var result = TryRead(TokenKind.Colon) ? ParseName(Expect(TokenKind.Identifier)) : null;
+                TypeSyntax? result = TryRead(TokenKind.Colon) ? ParseType() : null;
                 methods.Add(new MethodSyntax(method, parameters, result, visibility, ParseBody()));
             }
             else if (visibility != MemberVisibility.Private || Peek() is { Kind: TokenKind.Identifier })
             {
                 var field = Expect(TokenKind.Identifier);
                 Expect(TokenKind.Colon, ":");
-                fields.Add(new FieldSyntax(field, ParseName(Expect(TokenKind.Identifier)), visibility));
+                fields.Add(new FieldSyntax(field, ParseType(), visibility));
                 TryRead(TokenKind.Semicolon);
             }
             else if (constructor is null && TryRead(TokenKind.Keyword, "init"))
@@ -118,7 +119,7 @@ public sealed class KernParser(ITokenStream tokens) : Parser(tokens)
         {
             var name = Expect(TokenKind.Identifier);
             Expect(TokenKind.Colon, ":");
-            parameters.Add(new ParameterSyntax(name, ParseName(Expect(TokenKind.Identifier))));
+            parameters.Add(new ParameterSyntax(name, ParseType()));
         }
         while (TryRead(TokenKind.Comma));
 
@@ -192,7 +193,7 @@ public sealed class KernParser(ITokenStream tokens) : Parser(tokens)
         if (TryRead(TokenKind.Keyword, "var"))
         {
             var name = Expect(TokenKind.Identifier);
-            var type = TryRead(TokenKind.Colon) ? ParseName(Expect(TokenKind.Identifier)) : null;
+            TypeSyntax? type = TryRead(TokenKind.Colon) ? ParseType() : null;
             Expect(TokenKind.Operator, "=");
             return new VariableSyntax(name, type, ParseExpression());
         }
@@ -244,12 +245,58 @@ public sealed class KernParser(ITokenStream tokens) : Parser(tokens)
 
     private CallSyntax ParseCall(QualifiedName callee, int depth = 0) => new(callee, ParseArguments(depth));
 
-    private NewSyntax ParseNew(int depth) => new(ParseName(Expect(TokenKind.Identifier)), ParseArguments(depth));
+    private TypeSyntax ParseType()
+    {
+        var name = ParseName(Expect(TokenKind.Identifier));
+        var arrayDepth = 0;
+        while (Peek() is { Kind: TokenKind.LeftBracket })
+        {
+            if (++arrayDepth > MaxArrayDepth)
+                throw Unexpected("a type within the array nesting limit");
+            Read();
+            Expect(TokenKind.RightBracket, "]");
+        }
+        return new TypeSyntax(name, arrayDepth);
+    }
+
+    private ExpressionSyntax ParseNew(int depth)
+    {
+        var name = ParseName(Expect(TokenKind.Identifier));
+        if (!TryRead(TokenKind.LeftBracket))
+            return new NewSyntax(name, ParseArguments(depth));
+
+        var length = ParseExpression(depth: depth + 1);
+        Expect(TokenKind.RightBracket, "]");
+        var arrayDepth = 1;
+        while (Peek() is { Kind: TokenKind.LeftBracket } opening)
+        {
+            Read();
+            if (!TryRead(TokenKind.RightBracket))
+                return ParseIndex(new NewArraySyntax(name, arrayDepth, length), opening, depth);
+            if (++arrayDepth > MaxArrayDepth)
+                throw Unexpected("a type within the array nesting limit");
+        }
+        return new NewArraySyntax(name, arrayDepth, length);
+    }
+
+    private IndexSyntax ParseIndex(ExpressionSyntax receiver, Token opening, int depth)
+    {
+        var index = ParseExpression(depth: depth + 1);
+        Expect(TokenKind.RightBracket, "]");
+        return new IndexSyntax(receiver, opening, index);
+    }
 
     private ExpressionSyntax ParsePostfix(ExpressionSyntax receiver, int depth)
     {
-        while (TryRead(TokenKind.Dot))
+        while (Peek() is { Kind: TokenKind.Dot or TokenKind.LeftBracket } postfix)
         {
+            Read();
+            if (postfix.Kind == TokenKind.LeftBracket)
+            {
+                receiver = ParseIndex(receiver, postfix, depth);
+                continue;
+            }
+
             var member = Expect(TokenKind.Identifier);
             receiver = Peek() is { Kind: TokenKind.LeftParenthesis }
                 ? new MemberCallSyntax(receiver, member, ParseArguments(depth))
@@ -342,24 +389,24 @@ public sealed class KernParser(ITokenStream tokens) : Parser(tokens)
 
 public sealed record CompilationUnitSyntax(IReadOnlyList<FunctionSyntax> Functions, IReadOnlyList<AggregateSyntax> Aggregates,
     IReadOnlyList<EnumSyntax> Enums);
-public sealed record FunctionSyntax(Token Name, IReadOnlyList<ParameterSyntax> Parameters, QualifiedName? ReturnType,
+public sealed record FunctionSyntax(Token Name, IReadOnlyList<ParameterSyntax> Parameters, TypeSyntax? ReturnType,
     IReadOnlyList<StatementSyntax> Body);
 public sealed record AggregateSyntax(Token Name, bool IsStruct, Token? BaseName, IReadOnlyList<FieldSyntax> Fields, ConstructorSyntax? Constructor,
     IReadOnlyList<MethodSyntax> Methods);
 public sealed record EnumSyntax(Token Name, IReadOnlyList<EnumMemberSyntax> Members);
 public sealed record EnumMemberSyntax(Token Name, Token? Value, bool Negative);
-public sealed record MethodSyntax(Token Name, IReadOnlyList<ParameterSyntax> Parameters, QualifiedName? ReturnType,
+public sealed record MethodSyntax(Token Name, IReadOnlyList<ParameterSyntax> Parameters, TypeSyntax? ReturnType,
     MemberVisibility Visibility, IReadOnlyList<StatementSyntax> Body);
 public sealed record ConstructorSyntax(IReadOnlyList<ParameterSyntax> Parameters, BaseInitializerSyntax? BaseInitializer,
     IReadOnlyList<StatementSyntax> Body);
-public sealed record ParameterSyntax(Token Name, QualifiedName Type);
+public sealed record ParameterSyntax(Token Name, TypeSyntax Type);
 public sealed record BaseInitializerSyntax(Token Keyword, IReadOnlyList<ExpressionSyntax> Arguments);
-public sealed record FieldSyntax(Token Name, QualifiedName Type, MemberVisibility Visibility);
+public sealed record FieldSyntax(Token Name, TypeSyntax Type, MemberVisibility Visibility);
 public enum MemberVisibility { Private, Protected, Public }
 
 public abstract record StatementSyntax;
 public sealed record CallStatementSyntax(InvocationSyntax Call) : StatementSyntax;
-public sealed record VariableSyntax(Token Name, QualifiedName? Type, ExpressionSyntax Initializer) : StatementSyntax;
+public sealed record VariableSyntax(Token Name, TypeSyntax? Type, ExpressionSyntax Initializer) : StatementSyntax;
 public sealed record AssignmentSyntax(ExpressionSyntax Target, ExpressionSyntax Value) : StatementSyntax;
 public sealed record ReturnSyntax(Token Keyword, ExpressionSyntax? Value) : StatementSyntax;
 public sealed record BlockSyntax(Token OpenBrace, IReadOnlyList<StatementSyntax> Statements) : StatementSyntax;
@@ -376,6 +423,8 @@ public abstract record ExpressionSyntax(Token Token)
 public sealed record AtomSyntax(Token Token) : ExpressionSyntax(Token);
 public sealed record NameSyntax(QualifiedName Name) : ExpressionSyntax(Name.First);
 public sealed record FieldAccessSyntax(ExpressionSyntax Receiver, Token Field) : ExpressionSyntax(Field);
+public sealed record IndexSyntax(ExpressionSyntax Receiver, Token Opening, ExpressionSyntax Index) : ExpressionSyntax(Opening);
+public sealed record NewArraySyntax(QualifiedName Element, int ArrayDepth, ExpressionSyntax Length) : ExpressionSyntax(Element.First);
 public abstract record InvocationSyntax(Token Token, IReadOnlyList<ExpressionSyntax> Arguments) : ExpressionSyntax(Token);
 public sealed record CallSyntax(QualifiedName Callee, IReadOnlyList<ExpressionSyntax> Arguments) : InvocationSyntax(Callee.First, Arguments);
 public sealed record NewSyntax(QualifiedName ClassName, IReadOnlyList<ExpressionSyntax> Arguments)
@@ -384,6 +433,11 @@ public sealed record MemberCallSyntax(ExpressionSyntax Receiver, Token Method, I
     : InvocationSyntax(Method, Arguments);
 public sealed record UnarySyntax(Token Token, ExpressionSyntax Operand) : ExpressionSyntax(Token);
 public sealed record BinarySyntax(ExpressionSyntax Left, Token Token, ExpressionSyntax Right) : ExpressionSyntax(Token);
+
+public readonly record struct TypeSyntax(QualifiedName Name, int ArrayDepth)
+{
+    public override string ToString() => Name + string.Concat(Enumerable.Repeat("[]", ArrayDepth));
+}
 
 public sealed record QualifiedName(Token First, IReadOnlyList<Token> Suffix)
 {
