@@ -138,14 +138,14 @@ var bound = KernBinder.Bind(Parse("""
     }
     class Counter { public fn Read(value: Int32): Int32 { return value } }
     """));
-var boundDeclaration = (BoundDeclaration)bound.EntryPoint.Body[0];
+var boundDeclaration = (BoundDeclaration)bound.EntryPoint!.Body[0];
 var read = (BoundCall)boundDeclaration.Value;
 Equal(bound.Aggregates.Single().Methods.Single(), read.Method);
 Equal(bound.Aggregates.Single(), ((BoundNew)read.Receiver!).Aggregate);
 var sumArgument = (BoundBinary)read.Arguments.Single();
 Equal(System.Reflection.Metadata.PrimitiveTypeCode.Int32, sumArgument.Type.Primitive);
 Equal(BoundBinaryOperator.Add, sumArgument.Operator);
-var boundAssignment = (BoundAssignment)bound.EntryPoint.Body[1];
+var boundAssignment = (BoundAssignment)bound.EntryPoint!.Body[1];
 Equal(boundDeclaration.Variable, ((BoundVariablePlace)boundAssignment.Target).Variable);
 var abs = (BoundClrCall)boundAssignment.Value;
 Equal(typeof(int), abs.Method.ReturnType);

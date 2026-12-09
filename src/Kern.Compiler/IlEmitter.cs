@@ -7,6 +7,8 @@ namespace Kern.Compiler;
 
 public abstract class IlEmitter
 {
+    private static readonly Assembly runtimeContract = Assembly.Load("System.Runtime");
+
     private readonly MetadataBuilder metadata = new();
     private readonly Dictionary<Assembly, AssemblyReferenceHandle> assemblyReferences = new();
     private readonly Dictionary<Type, TypeReferenceHandle> typeReferences = new();
@@ -17,7 +19,7 @@ public abstract class IlEmitter
     private BlobHandle constructorSignature;
     private MemberReferenceHandle objectConstructor;
 
-    protected IlEmitter(string assemblyName)
+    protected IlEmitter(string assemblyName, bool library)
     {
         bodyEncoder = new MethodBodyStreamEncoder(bodies);
         metadata.AddModule(0, metadata.GetOrAddString(assemblyName + ".dll"), metadata.GetOrAddGuid(Guid.NewGuid()), default, default);
@@ -26,7 +28,9 @@ public abstract class IlEmitter
         var firstField = MetadataTokens.FieldDefinitionHandle(1);
         var firstMethod = MetadataTokens.MethodDefinitionHandle(1);
         metadata.AddTypeDefinition(0, default, metadata.GetOrAddString("<Module>"), default, firstField, firstMethod);
-        metadata.AddTypeDefinition(TypeAttributes.Abstract | TypeAttributes.Sealed, default, metadata.GetOrAddString("<KernProgram>"),
+        var moduleAttributes = TypeAttributes.Abstract | TypeAttributes.Sealed;
+        metadata.AddTypeDefinition(library ? moduleAttributes | TypeAttributes.Public : moduleAttributes,
+            library ? metadata.GetOrAddString("Kern") : default, metadata.GetOrAddString(library ? assemblyName : "<KernProgram>"),
             ReferenceType(typeof(object)), firstField, firstMethod);
         voidSignature = MethodSignature(null, []);
     }
@@ -90,15 +94,21 @@ public abstract class IlEmitter
         if (typeReferences.TryGetValue(type, out var typeReference))
             return typeReference;
 
-        if (!assemblyReferences.TryGetValue(type.Assembly, out var assemblyReference))
+        // Export CLR base types through the contract assembly used by .NET reference packs.
+        var definingAssembly = type == typeof(object) || type == typeof(ValueType) || type == typeof(Enum)
+            ? runtimeContract : type.Assembly;
+        if (!assemblyReferences.TryGetValue(definingAssembly, out var assemblyReference))
         {
-            var assembly = type.Assembly.GetName();
-            assemblyReference = metadata.AddAssemblyReference(metadata.GetOrAddString(assembly.Name!), assembly.Version!, default,
-                metadata.GetOrAddBlob(assembly.GetPublicKeyToken()!), 0, default);
-            assemblyReferences.Add(type.Assembly, assemblyReference);
+            var assembly = definingAssembly.GetName();
+            var culture = string.IsNullOrEmpty(assembly.CultureName) ? default : metadata.GetOrAddString(assembly.CultureName);
+            var token = assembly.GetPublicKeyToken();
+            assemblyReference = metadata.AddAssemblyReference(metadata.GetOrAddString(assembly.Name!), assembly.Version!, culture,
+                token is { Length: > 0 } ? metadata.GetOrAddBlob(token) : default, 0, default);
+            assemblyReferences.Add(definingAssembly, assemblyReference);
         }
 
-        typeReference = metadata.AddTypeReference(assemblyReference, metadata.GetOrAddString(type.Namespace!), metadata.GetOrAddString(type.Name));
+        var typeNamespace = string.IsNullOrEmpty(type.Namespace) ? default : metadata.GetOrAddString(type.Namespace);
+        typeReference = metadata.AddTypeReference(assemblyReference, typeNamespace, metadata.GetOrAddString(type.Name));
         typeReferences.Add(type, typeReference);
         return typeReference;
     }
@@ -180,10 +190,11 @@ public abstract class IlEmitter
             encoder.Type(type.Definition, type.IsValueType);
     }
 
-    protected BlobBuilder BuildExecutable(MethodDefinitionHandle entryPoint)
+    protected BlobBuilder BuildAssembly(MethodDefinitionHandle entryPoint)
     {
         var image = new BlobBuilder();
-        new ManagedPEBuilder(PEHeaderBuilder.CreateExecutableHeader(), new MetadataRootBuilder(metadata), bodies,
+        var header = entryPoint.IsNil ? PEHeaderBuilder.CreateLibraryHeader() : PEHeaderBuilder.CreateExecutableHeader();
+        new ManagedPEBuilder(header, new MetadataRootBuilder(metadata), bodies,
             entryPoint: entryPoint).Serialize(image);
         return image;
     }

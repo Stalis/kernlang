@@ -13,10 +13,10 @@ public sealed class KernIlEmitter : IlEmitter
     private readonly Dictionary<BoundField, FieldDefinitionHandle> fields = new();
     private readonly Dictionary<MethodInfo, MemberReferenceHandle> methodReferences = new();
 
-    private KernIlEmitter(string assemblyName) : base(assemblyName) { }
+    private KernIlEmitter(string assemblyName, bool library) : base(assemblyName, library) { }
 
     public static BlobBuilder Emit(BoundProgram program, string assemblyName) =>
-        new KernIlEmitter(assemblyName).EmitProgram(program);
+        new KernIlEmitter(assemblyName, program.EntryPoint is null).EmitProgram(program);
 
     private BlobBuilder EmitProgram(BoundProgram program)
     {
@@ -104,7 +104,7 @@ public sealed class KernIlEmitter : IlEmitter
                 DefineInterfaceMethod(method.Name, GetParameters(method), method.Result.IsVoid ? null : ToSlot(method.Result));
         }
 
-        return BuildExecutable(methods[program.EntryPoint]);
+        return BuildAssembly(program.EntryPoint is { } entryPoint ? methods[entryPoint] : default);
     }
 
     private void EmitRoutine(BoundRoutine routine)

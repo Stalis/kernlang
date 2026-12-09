@@ -55,7 +55,7 @@ public readonly record struct KernType
     }
 }
 
-public sealed record BoundProgram(BoundRoutine EntryPoint, IReadOnlyList<BoundRoutine> Functions, IReadOnlyList<BoundAggregate> Aggregates,
+public sealed record BoundProgram(BoundRoutine? EntryPoint, IReadOnlyList<BoundRoutine> Functions, IReadOnlyList<BoundAggregate> Aggregates,
     IReadOnlyList<BoundEnum> Enums, IReadOnlyList<BoundInterface> Interfaces);
 
 public sealed class BoundAggregate(string name, BoundSpan span, bool isStruct)

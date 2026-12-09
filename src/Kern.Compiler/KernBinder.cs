@@ -13,11 +13,16 @@ public sealed class KernBinder
     private readonly Dictionary<string, BoundInterface> interfaces = new(StringComparer.Ordinal);
     private readonly Dictionary<PrimitiveTypeCode, MethodInfo> printMethods = new();
 
-    private KernBinder() { }
+    private readonly IReadOnlyList<Assembly> references;
 
-    public static BoundProgram Bind(CompilationUnitSyntax syntax) => new KernBinder().BindProgram(syntax);
+    private KernBinder(IReadOnlyList<Assembly> references) => this.references = references;
 
-    private BoundProgram BindProgram(CompilationUnitSyntax syntax)
+    public static BoundProgram Bind(CompilationUnitSyntax syntax, bool library = false) => Bind(syntax, library, null);
+
+    internal static BoundProgram Bind(CompilationUnitSyntax syntax, bool library, IReadOnlyList<Assembly>? references) =>
+        new KernBinder(references ?? []).BindProgram(syntax, library);
+
+    private BoundProgram BindProgram(CompilationUnitSyntax syntax, bool library)
     {
         var declaredAggregates = new BoundAggregate[syntax.Aggregates.Count];
         for (var i = 0; i < declaredAggregates.Length; i++)
@@ -53,7 +58,7 @@ public sealed class KernBinder
             var name = function.Name;
             if (functions.ContainsKey(name.Text))
                 throw Error(name, $"Duplicate function '{name.Text}'.");
-            if (name.Text == "main" && (function.Parameters.Count != 0 || function.ReturnType is not null))
+            if (!library && name.Text == "main" && (function.Parameters.Count != 0 || function.ReturnType is not null))
                 throw Error(name, "Entry point 'main' must have no parameters or return type.");
 
             var result = function.ReturnType is { } annotation ? ResolveType(annotation) : KernType.Void;
@@ -63,7 +68,8 @@ public sealed class KernBinder
             declaredFunctions[i] = routine;
         }
 
-        if (!functions.TryGetValue("main", out var entryPoint))
+        BoundRoutine? entryPoint = null;
+        if (!library && !functions.TryGetValue("main", out entryPoint))
             throw new CompilationException("Expected an entry point 'fn main()'.");
 
         for (var i = 0; i < declaredAggregates.Length; i++)
@@ -586,7 +592,7 @@ public sealed class KernBinder
     {
         for (var i = 0; i < fieldCount; i++)
         {
-            if (FindClrType(ClrTypePrefix(name, i)) is not { } type)
+            if (FindClrType(ClrTypePrefix(name, i), name.First) is not { } type)
                 continue;
             var member = name.Suffix[i];
             var members = type.GetMember(member.Text, MemberTypes.Property,
@@ -741,7 +747,7 @@ public sealed class KernBinder
 
         var receiverParts = name.Suffix.Count - 1;
         var typeName = ClrTypePrefix(name, receiverParts);
-        if (FindClrType(typeName) is { } clrType)
+        if (FindClrType(typeName, name.First) is { } clrType)
             return BindClrCall(call, methodName.Text, clrType, null, scope, depth);
         if (BindStaticProperty(name, receiverParts, write: false, out var consumed) is { } receiver)
         {
@@ -841,7 +847,7 @@ public sealed class KernBinder
                 continue;
 
             var candidateResult = ClrValueType(method.ReturnType);
-            if ((candidateResult is null && method.ReturnType != typeof(void)) || !Matches(method, signature))
+            if ((candidateResult is null && !IsClrVoid(method.ReturnType)) || !Matches(method, signature))
                 continue;
             if (match is not null)
                 throw Error(site, $"Ambiguous {(instance ? "instance" : "static")} .NET overload for '{type.FullName}.{name}'.");
@@ -1003,35 +1009,47 @@ public sealed class KernBinder
             "bool" => PrimitiveTypeCode.Boolean,
             "char" => PrimitiveTypeCode.Char,
             "string" => PrimitiveTypeCode.String,
-            _ => ClrValueType(FindClrType(name.ToString())) ?? throw Error(name.First, $"Unknown or unsupported type '{name}'."),
+            _ => ClrValueType(FindClrType(name.ToString(), name.First)) ?? throw Error(name.First, $"Unknown or unsupported type '{name}'."),
         });
     }
 
-    private static Type? FindClrType(string name)
+    private Type? FindClrType(string name, Token site)
     {
-        if (!name.Contains('.'))
-            name = "System." + name;
-
-        // shortcut: reference the core library and console assembly until Kern supports explicit assembly references.
-        var type = typeof(object).Assembly.GetType(name) ?? typeof(Console).Assembly.GetType(name);
-        return type is { IsPublic: true, ContainsGenericParameters: false } ? type : null;
-    }
-
-    private static PrimitiveTypeCode? ClrValueType(Type? type)
-    {
-        if (type is null || type.IsEnum)
-            return null;
-        return Type.GetTypeCode(type) switch
+        var systemName = name.Contains('.') ? name : "System." + name;
+        var match = typeof(object).Assembly.GetType(systemName) ?? typeof(Console).Assembly.GetType(systemName);
+        if (!IsSupportedClrType(match))
+            match = null;
+        foreach (var assembly in references)
         {
-            TypeCode.Boolean => PrimitiveTypeCode.Boolean,
-            TypeCode.Char => PrimitiveTypeCode.Char,
-            TypeCode.Int32 => PrimitiveTypeCode.Int32,
-            TypeCode.Int64 => PrimitiveTypeCode.Int64,
-            TypeCode.Double => PrimitiveTypeCode.Double,
-            TypeCode.String => PrimitiveTypeCode.String,
-            _ => null,
-        };
+            var candidate = assembly.GetType(name);
+            // A forwarded type belongs to its defining assembly, not the forwarding reference.
+            if (!IsSupportedClrType(candidate) || candidate!.Assembly != assembly)
+                continue;
+            if (match is not null)
+                throw Error(site, $"Ambiguous .NET type '{name}' in '{match.Assembly.FullName}' and '{assembly.FullName}'.");
+            match = candidate;
+        }
+        return match;
     }
+
+    private static bool IsSupportedClrType(Type? type) => type is { IsPublic: true, ContainsGenericParameters: false };
+
+    // Runtime and metadata-only Type objects cannot be compared across contexts.
+    private static bool IsCoreAssembly(Type type) =>
+        type.Assembly == typeof(object).Assembly || type.Assembly.FullName == typeof(object).Assembly.FullName;
+
+    private static bool IsClrVoid(Type type) => type.FullName == "System.Void" && IsCoreAssembly(type);
+
+    private static PrimitiveTypeCode? ClrValueType(Type? type) => type is not null && IsCoreAssembly(type) ? type.FullName switch
+    {
+        "System.Boolean" => PrimitiveTypeCode.Boolean,
+        "System.Char" => PrimitiveTypeCode.Char,
+        "System.Int32" => PrimitiveTypeCode.Int32,
+        "System.Int64" => PrimitiveTypeCode.Int64,
+        "System.Double" => PrimitiveTypeCode.Double,
+        "System.String" => PrimitiveTypeCode.String,
+        _ => null,
+    } : null;
 
     private static Type ClrReceiverType(KernType type) => type.Aggregate is not null ? typeof(object) : type.ClrPrimitive;
 

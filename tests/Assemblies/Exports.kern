@@ -1,0 +1,11 @@
+fn answer(): Int32 {
+    var initial = Foreign.Arithmetic.Initial
+    Foreign.Arithmetic.RejectNegative(initial)
+    return Foreign.Arithmetic.Increment(initial)
+}
+
+enum State { Ready = 42 }
+struct Box { public state: State }
+class Counter {
+    public fn read(): Int32 { return answer() }
+}

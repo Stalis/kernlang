@@ -1,0 +1,10 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <OutputType>Exe</OutputType>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="Exports" HintPath="$(KernAssembly)" />
+    <Reference Include="ForeignApi" HintPath="$(ForeignAssembly)" />
+  </ItemGroup>
+</Project>

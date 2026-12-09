@@ -388,7 +388,7 @@
   <Target Name="Test">
     <Exec Command="dotnet build &quot;$(Compiler)&quot; --output &quot;$(Scratch)/compiler&quot;" />
     <MakeDir Directories="$(Scratch)" />
-    <CallTarget Targets="RunCase;RejectSource" />
+    <CallTarget Targets="RunCase;RejectSource;TestAssemblies" />
     <RemoveDir Directories="$(Scratch)" />
   </Target>
   <Target Name="RunCase" Inputs="%(TestCase.Identity)" Outputs="$(Scratch)/%(TestCase.Identity).dll">
@@ -409,5 +409,42 @@
            Text="%(RejectCase.Identity): expected exit code 1 and '%(RejectCase.Expected)'; got $(ExitCode): $(ActualError)." />
     <Error Condition="Exists('$(Scratch)/%(RejectCase.Identity).dll') Or Exists('$(Scratch)/%(RejectCase.Identity).runtimeconfig.json')"
            Text="%(RejectCase.Identity): compiler wrote output for invalid source." />
+  </Target>
+  <Target Name="TestAssemblies">
+    <PropertyGroup>
+      <Interop>$(Scratch)/interop</Interop>
+      <AssemblyCases>$(MSBuildThisFileDirectory)../Assemblies</AssemblyCases>
+      <ForeignAssembly>$(Interop)/ForeignApi.dll</ForeignAssembly>
+      <KernAssembly>$(Interop)/Exports.dll</KernAssembly>
+      <Compile>dotnet &quot;$(Scratch)/compiler/Kern.Compiler.dll&quot;</Compile>
+      <ExpectedNoMain>Expected an entry point 'fn main()'.</ExpectedNoMain>
+      <ExpectedUnreferenced>2:19: Unknown variable 'Foreign'.</ExpectedUnreferenced>
+      <ExpectedDuplicate>Conflicting assembly references for 'ForeignApi': '$(ForeignAssembly)' and '$(ForeignAssembly)'.</ExpectedDuplicate>
+    </PropertyGroup>
+    <Exec Command="dotnet build &quot;$(AssemblyCases)/Reference/Reference.csproj&quot; --output &quot;$(Interop)&quot;" />
+    <Exec Command="$(Compile) &quot;$(AssemblyCases)/Exports.kern&quot; &quot;$(Interop)&quot; --library --reference &quot;$(ForeignAssembly)&quot;" />
+    <Error Condition="Exists('$(Interop)/Exports.runtimeconfig.json')" Text="Library mode wrote a runtimeconfig file." />
+    <Exec Command="dotnet run --project &quot;$(AssemblyCases)/Consumer/Consumer.csproj&quot; -p:KernAssembly=&quot;$(KernAssembly)&quot; -p:ForeignAssembly=&quot;$(ForeignAssembly)&quot;" />
+    <Exec Command="$(Compile) &quot;$(AssemblyCases)/Exports.kern&quot; &quot;$(Interop)/rejected&quot; --reference &quot;$(ForeignAssembly)&quot;"
+          IgnoreExitCode="true" IgnoreStandardErrorWarningFormat="true" ConsoleToMSBuild="true">
+      <Output TaskParameter="ExitCode" PropertyName="NoMainExit" />
+      <Output TaskParameter="ConsoleOutput" PropertyName="NoMainError" />
+    </Exec>
+    <Error Condition="'$(NoMainExit)' != '1' Or '$(NoMainError)' != '$(ExpectedNoMain)'"
+           Text="Executable mode did not reject missing main: $(NoMainExit) $(NoMainError)" />
+    <Exec Command="$(Compile) &quot;$(AssemblyCases)/Exports.kern&quot; &quot;$(Interop)/rejected&quot; --library"
+          IgnoreExitCode="true" IgnoreStandardErrorWarningFormat="true" ConsoleToMSBuild="true">
+      <Output TaskParameter="ExitCode" PropertyName="UnreferencedExit" />
+      <Output TaskParameter="ConsoleOutput" PropertyName="UnreferencedError" />
+    </Exec>
+    <Error Condition="'$(UnreferencedExit)' != '1' Or '$(UnreferencedError)' != '$(ExpectedUnreferenced)'"
+           Text="A missing assembly reference did not produce a diagnostic." />
+    <Exec Command="$(Compile) &quot;$(AssemblyCases)/Exports.kern&quot; &quot;$(Interop)/rejected&quot; --library --reference &quot;$(ForeignAssembly)&quot; --reference &quot;$(ForeignAssembly)&quot;"
+          IgnoreExitCode="true" IgnoreStandardErrorWarningFormat="true" ConsoleToMSBuild="true">
+      <Output TaskParameter="ExitCode" PropertyName="DuplicateExit" />
+      <Output TaskParameter="ConsoleOutput" PropertyName="DuplicateError" />
+    </Exec>
+    <Error Condition="'$(DuplicateExit)' != '1' Or '$(DuplicateError)' != '$(ExpectedDuplicate)' Or Exists('$(Interop)/rejected/Exports.dll')"
+           Text="Invalid references were not rejected cleanly." />
   </Target>
 </Project>
