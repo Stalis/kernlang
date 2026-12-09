@@ -265,6 +265,27 @@ ExpectBindingError("struct S { public virtual fn f() {} } fn main() {}",
     "1:30: 'virtual' requires a public or protected class method.");
 Console.WriteLine("Virtual override binding checks passed.");
 
+ExpectBindingError("fn main() { var s = \"x\" s.Length = 0 }",
+    "1:27: CLR property 'System.String.Length' is read-only.");
+ExpectBindingError("fn main() { var s = \"x\" s[0] = 'y' }",
+    "1:26: CLR indexer on 'System.String' is read-only.");
+ExpectBindingError("fn main() { var s = \"x\" print(s[false]) }",
+    "1:32: No supported CLR indexer on 'System.String' accepts Boolean.");
+ExpectBindingError("fn main() { System.Environment.ExitCode = true }",
+    "1:32: CLR member 'ExitCode' requires Int32, found Boolean.");
+ExpectBindingError("fn main() { var x = System.Console.Out }",
+    "1:36: CLR property 'System.Console.Out' has an unsupported signature.");
+var indexProgram = KernBinder.Bind(Parse("""
+    fn main() {}
+    fn at(text: string, index: Int32): char { return text[index] }
+    """));
+var indexImage = KernIlEmitter.Emit(indexProgram, "ClrIndexerTest");
+var at = System.Reflection.Assembly.Load(indexImage.ToArray()).EntryPoint!.DeclaringType!.GetMethod("at")!;
+Equal('x', at.Invoke(null, ["x", 0]));
+ExpectInvocationError<IndexOutOfRangeException>(at, ["x", -1]);
+ExpectInvocationError<IndexOutOfRangeException>(at, ["x", 1]);
+Console.WriteLine("CLR property and indexer checks passed.");
+
 static void ExpectInvocationError<T>(System.Reflection.MethodInfo method, object?[] arguments) where T : Exception
 {
     try

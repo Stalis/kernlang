@@ -1,0 +1,25 @@
+class Settings { public ExitCode: i64 }
+
+fn main() {
+    var text = "Kern😀"
+    var size: Int32 = text.Length
+    print(size)
+    print(text[0])
+    var offset: Int32 = 2
+    print(text[offset])
+    print(" Kern ".Trim()[3])
+    print(System.Char.IsHighSurrogate(text[4]))
+    print(System.Char.IsLowSurrogate(text[5]))
+
+    var saved = System.Environment.ExitCode
+    defer { System.Environment.ExitCode = saved }
+    System.Environment.ExitCode = 42
+    print(Environment.ExitCode)
+    print(System.Environment.ExitCode.ToString("X"))
+    var zero: Int32 = 0
+    print(System.Environment.NewLine.Length > zero)
+
+    var Environment = new Settings()
+    Environment.ExitCode = 17
+    print(Environment.ExitCode)
+}

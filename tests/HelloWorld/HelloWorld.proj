@@ -61,6 +61,9 @@
     <TestCase Include="virtual-methods">
       <Expected>31;32;90;43;24;65;26;27</Expected>
     </TestCase>
+    <TestCase Include="clr-properties">
+      <Expected>6;K;r;n;True;True;42;2A;True;17</Expected>
+    </TestCase>
     <RejectCase Include="invalid">
       <Source>this is not valid Kern source @?!</Source>
       <Expected>1:1: Expected 'fn', found 'this'.</Expected>

@@ -465,9 +465,9 @@ public sealed class KernBinder
         return new BoundReturn(ConvertAssignable(expected, value), span);
     }
 
-    private BoundAssignment BindAssignment(AssignmentSyntax assignment, RoutineScope scope)
+    private BoundStatement BindAssignment(AssignmentSyntax assignment, RoutineScope scope)
     {
-        BoundPlace target;
+        BoundExpression target;
         Token site;
         if (assignment.Target is NameSyntax name)
         {
@@ -483,20 +483,19 @@ public sealed class KernBinder
             }
             else
             {
-                var receiver = BindName(name.Name, scope, name.Name.Suffix.Count - 1);
                 site = name.Name.Suffix[^1];
-                target = BindFieldTarget(receiver, site, scope);
+                target = BindName(name.Name, scope, name.Name.Suffix.Count, write: true);
             }
         }
         else if (assignment.Target is FieldAccessSyntax field)
         {
             site = field.Field;
-            target = BindFieldTarget(BindExpression(field.Receiver, scope), site, scope);
+            target = BindMember(BindExpression(field.Receiver, scope), site, scope.Routine.Owner, write: true);
         }
         else if (assignment.Target is IndexSyntax index)
         {
             site = index.Opening;
-            target = BindIndex(index, scope, 0);
+            target = BindIndex(index, scope, 0, write: true);
         }
         else
         {
@@ -506,8 +505,17 @@ public sealed class KernBinder
         if (target is BoundFieldPlace { Receiver: var structReceiver } && structReceiver.Type.Aggregate is { IsStruct: true } &&
             !BoundPlace.IsWritableStruct(structReceiver))
             throw Error(site, "Cannot assign a field of a temporary or read-only struct.");
+        if (target is not BoundPlace place)
+            throw Error(site, "Expected a writable assignment target.");
 
         var value = BindExpression(assignment.Value, scope, int32Literals: target.Type.Primitive == PrimitiveTypeCode.Int32);
+        if (place is ClrSetter setter)
+        {
+            value = RequireType(site, setter.Type, value, "CLR member");
+            var call = new BoundClrCall(setter.Method, setter.ReceiverType, setter.Receiver,
+                setter.Index is { } offset ? [offset, value] : [value], KernType.Void, setter.Span);
+            return new BoundExpressionStatement(call, setter.Span);
+        }
         if (target is BoundIndex)
         {
             if (!IsAssignable(target.Type, value.Type))
@@ -518,10 +526,10 @@ public sealed class KernBinder
         {
             value = RequireType(site, target.Type, value, target is BoundFieldPlace ? "Field" : "Variable");
         }
-        return new BoundAssignment(target, value, target.Span);
+        return new BoundAssignment(place, value, place.Span);
     }
 
-    private BoundExpression BindName(QualifiedName name, RoutineScope scope, int fieldCount)
+    private BoundExpression BindName(QualifiedName name, RoutineScope scope, int fieldCount, bool write = false)
     {
         BoundExpression value;
         var start = 0;
@@ -544,6 +552,10 @@ public sealed class KernBinder
                 value = new BoundInteger(constant, new KernType(default, Enum: type), BoundSpan.From(member));
                 start = 1;
             }
+            else if (variable is null && BindStaticProperty(name, fieldCount, write, out start) is { } property)
+            {
+                value = property;
+            }
             else
             {
                 value = new BoundVariablePlace(variable ?? throw Error(name.First, $"Unknown variable '{name.First.Text}'."), span);
@@ -551,27 +563,105 @@ public sealed class KernBinder
         }
 
         for (var i = start; i < fieldCount; i++)
-            value = BindMember(value, name.Suffix[i], scope.Routine.Owner);
+            value = BindMember(value, name.Suffix[i], scope.Routine.Owner, write && i == fieldCount - 1);
         return value;
     }
 
-    private BoundExpression BindMember(BoundExpression receiver, Token name, BoundAggregate? owner) =>
-        receiver.Type.ArrayDepth != 0 && name.Text == "Length"
-            ? new BoundArrayLength(receiver, BoundSpan.From(name))
-            : BindField(receiver, name, owner);
+    private BoundExpression BindMember(BoundExpression receiver, Token name, BoundAggregate? owner, bool write = false)
+    {
+        if (receiver.Type.ArrayDepth != 0 && name.Text == "Length")
+            return write ? throw Error(name, "Array length is read-only.") : new BoundArrayLength(receiver, BoundSpan.From(name));
 
-    private BoundFieldPlace BindFieldTarget(BoundExpression receiver, Token name, RoutineScope scope) =>
-        receiver.Type.ArrayDepth != 0 && name.Text == "Length"
-            ? throw Error(name, "Array length is read-only.")
-            : BindField(receiver, name, scope.Routine.Owner);
+        if (receiver.Type.Primitive != default)
+        {
+            var type = receiver.Type.ClrPrimitive;
+            var members = type.GetMember(name.Text, MemberTypes.Property, BindingFlags.Public | BindingFlags.Instance);
+            if (BindClrProperty(members, type, receiver, null, name, write) is { } property)
+                return property;
+        }
+        return BindField(receiver, name, owner);
+    }
 
-    private BoundIndex BindIndex(IndexSyntax index, RoutineScope scope, int depth)
+    private BoundExpression? BindStaticProperty(QualifiedName name, int fieldCount, bool write, out int consumed)
+    {
+        for (var i = 0; i < fieldCount; i++)
+        {
+            if (FindClrType(ClrTypePrefix(name, i)) is not { } type)
+                continue;
+            var member = name.Suffix[i];
+            var members = type.GetMember(member.Text, MemberTypes.Property,
+                BindingFlags.Public | BindingFlags.Static | BindingFlags.FlattenHierarchy);
+            if (BindClrProperty(members, type, null, null, member, write && i == fieldCount - 1) is { } property)
+            {
+                consumed = i + 1;
+                return property;
+            }
+        }
+        consumed = 0;
+        return null;
+    }
+
+    private static string ClrTypePrefix(QualifiedName name, int suffixCount) => suffixCount == 0 ? name.First.Text
+        : name.First.Text + "." + string.Join(".", name.Suffix.Take(suffixCount).Select(static part => part.Text));
+
+    private BoundExpression BindIndex(IndexSyntax index, RoutineScope scope, int depth, bool write = false)
     {
         var receiver = BindExpression(index.Receiver, scope, depth + 1);
-        if (receiver.Type.ArrayDepth == 0)
-            throw Error(index.Opening, $"Cannot index a value of type {receiver.Type}.");
-        var offset = BindArrayInteger(index.Index, scope, depth, "index");
-        return new BoundIndex(receiver, offset, BoundSpan.From(index.Opening));
+        if (receiver.Type.ArrayDepth != 0)
+        {
+            var offset = BindArrayInteger(index.Index, scope, depth, "index");
+            return new BoundIndex(receiver, offset, BoundSpan.From(index.Opening));
+        }
+
+        if (receiver.Type.Primitive != default)
+        {
+            var type = receiver.Type.ClrPrimitive;
+            var members = type.GetDefaultMembers();
+            if (members.Length != 0)
+            {
+                var offset = BindExpression(index.Index, scope, depth + 1, int32Literals: true);
+                if (BindClrProperty(members, type, receiver, offset, index.Opening, write) is { } property)
+                    return property;
+                throw Error(index.Opening, $"No supported CLR indexer on '{type.FullName}' accepts {offset.Type}.");
+            }
+        }
+        throw Error(index.Opening, $"Cannot index a value of type {receiver.Type}.");
+    }
+
+    private static BoundExpression? BindClrProperty(MemberInfo[] members, Type type, BoundExpression? receiver,
+        BoundExpression? index, Token site, bool write)
+    {
+        string Subject() => index is null ? $"CLR property '{type.FullName}.{site.Text}'" : $"CLR indexer on '{type.FullName}'";
+        PropertyInfo? match = null;
+        foreach (var member in members)
+        {
+            if (member is not PropertyInfo property || !property.DeclaringType!.IsPublic)
+                continue;
+            var parameters = property.GetIndexParameters();
+            if (index is null ? parameters.Length != 0
+                : parameters.Length != 1 || (ClrValueType(parameters[0].ParameterType) is not { } code || new KernType(code) != index.Type))
+                continue;
+            if ((property.GetGetMethod() ?? property.GetSetMethod()) is not { } accessor ||
+                accessor.IsStatic != (receiver is null))
+                continue;
+            if (match is not null)
+                throw Error(site, $"Ambiguous {Subject()}.");
+            match = property;
+        }
+        if (match is null)
+            return null;
+
+        var method = write ? match.GetSetMethod() : match.GetGetMethod();
+        if (method is null)
+            throw Error(site, $"{Subject()} is {(write ? "read-only" : "write-only")}.");
+        if (method.IsAbstract || ClrValueType(match.PropertyType) is not { } primitive)
+            throw Error(site, $"{Subject()} has an unsupported signature.");
+
+        var result = new KernType(primitive);
+        var span = BoundSpan.From(site);
+        if (write)
+            return new ClrSetter(method, type, receiver, index, result, span);
+        return new BoundClrCall(method, type, receiver, index is null ? [] : [index], result, span);
     }
 
     private BoundExpression BindArrayInteger(ExpressionSyntax syntax, RoutineScope scope, int depth, string subject)
@@ -649,10 +739,17 @@ public sealed class KernBinder
         if (scope.Names.Find(name.First.Text) is not null || name.First.Text == "self")
             return BindInstanceCall(call, methodName, BindName(name, scope, name.Suffix.Count - 1), scope, depth);
 
-        var typeName = name.Suffix.Count == 1 ? name.First.Text
-            : name.First.Text + "." + string.Join(".", name.Suffix.Take(name.Suffix.Count - 1).Select(static part => part.Text));
-        var clrType = FindClrType(typeName) ?? throw Error(name.First, $"Unknown .NET type '{typeName}'.");
-        return BindClrCall(call, methodName.Text, clrType, null, scope, depth);
+        var receiverParts = name.Suffix.Count - 1;
+        var typeName = ClrTypePrefix(name, receiverParts);
+        if (FindClrType(typeName) is { } clrType)
+            return BindClrCall(call, methodName.Text, clrType, null, scope, depth);
+        if (BindStaticProperty(name, receiverParts, write: false, out var consumed) is { } receiver)
+        {
+            for (var i = consumed; i < receiverParts; i++)
+                receiver = BindMember(receiver, name.Suffix[i], scope.Routine.Owner);
+            return BindInstanceCall(call, methodName, receiver, scope, depth);
+        }
+        throw Error(name.First, $"Unknown .NET type '{typeName}'.");
     }
 
     private BoundExpression BindInstanceCall(InvocationSyntax call, Token name, BoundExpression receiver, RoutineScope scope, int depth)
@@ -1022,6 +1119,9 @@ public sealed class KernBinder
     private static CompilationException Error(Token token, string message) => Error(BoundSpan.From(token), message);
     private static CompilationException Error(BoundSpan span, string message) =>
         new($"{span.Start.Line}:{span.Start.Column}: {message}");
+
+    private sealed record ClrSetter(MethodInfo Method, Type ReceiverType, BoundExpression? Receiver, BoundExpression? Index,
+        KernType Type, BoundSpan Span) : BoundPlace(Type, Span);
 
     private sealed class AggregateScope(BoundAggregate type)
     {
