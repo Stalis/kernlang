@@ -1,0 +1,13 @@
+<Project>
+  <Import Project="Sdk.props" Sdk="Microsoft.NET.Sdk" />
+  <PropertyGroup>
+    <OutputType Condition="'$(OutputType)' == ''">Library</OutputType>
+    <TargetFramework Condition="'$(TargetFramework)' == ''">net8.0</TargetFramework>
+    <EnableDefaultKernItems Condition="'$(EnableDefaultKernItems)' == ''">true</EnableDefaultKernItems>
+    <GenerateAssemblyInfo>false</GenerateAssemblyInfo>
+    <GenerateTargetFrameworkAttribute>false</GenerateTargetFrameworkAttribute>
+    <ProduceReferenceAssembly>false</ProduceReferenceAssembly>
+    <UseAppHost>false</UseAppHost>
+    <DebugSymbols>false</DebugSymbols>
+  </PropertyGroup>
+</Project>

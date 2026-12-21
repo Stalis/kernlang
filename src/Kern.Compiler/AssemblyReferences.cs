@@ -7,7 +7,7 @@ internal sealed class AssemblyReferences : IDisposable
     private readonly MetadataLoadContext context;
     public IReadOnlyList<Assembly> Assemblies { get; }
 
-    public AssemblyReferences(IReadOnlyList<string> paths, string outputName)
+    public AssemblyReferences(IReadOnlyList<string> paths, string outputName, bool targetReferences = false)
     {
         var core = typeof(object).Assembly;
         var runtimeDirectory = Path.GetDirectoryName(core.Location);
@@ -15,7 +15,7 @@ internal sealed class AssemblyReferences : IDisposable
             .Where(path => Path.GetDirectoryName(path) == runtimeDirectory);
         var resolverPaths = new List<string>();
         var names = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var path in platformPaths)
+        foreach (var path in targetReferences ? [] : platformPaths)
         {
             resolverPaths.Add(path);
             names.TryAdd(Path.GetFileNameWithoutExtension(path), path);
@@ -34,7 +34,7 @@ internal sealed class AssemblyReferences : IDisposable
             resolverPaths.Add(path);
         }
 
-        context = new MetadataLoadContext(new PathAssemblyResolver(resolverPaths), core.GetName().Name);
+        context = new MetadataLoadContext(new PathAssemblyResolver(resolverPaths), targetReferences ? "System.Runtime" : core.GetName().Name);
         try
         {
             var assemblies = new Assembly[references.Length];

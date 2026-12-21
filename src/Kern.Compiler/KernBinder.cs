@@ -14,13 +14,14 @@ public sealed class KernBinder
     private readonly Dictionary<PrimitiveTypeCode, MethodInfo> printMethods = new();
 
     private readonly IReadOnlyList<Assembly> references;
+    private readonly bool targetReferences;
 
-    private KernBinder(IReadOnlyList<Assembly> references) => this.references = references;
+    private KernBinder(IReadOnlyList<Assembly> references, bool targetReferences = false) { this.references = references; this.targetReferences = targetReferences; }
 
     public static BoundProgram Bind(CompilationUnitSyntax syntax, bool library = false) => Bind(syntax, library, null);
 
-    internal static BoundProgram Bind(CompilationUnitSyntax syntax, bool library, IReadOnlyList<Assembly>? references) =>
-        new KernBinder(references ?? []).BindProgram(syntax, library);
+    internal static BoundProgram Bind(CompilationUnitSyntax syntax, bool library, IReadOnlyList<Assembly>? references, bool targetReferences = false) =>
+        new KernBinder(references ?? [], targetReferences).BindProgram(syntax, library);
 
     private BoundProgram BindProgram(CompilationUnitSyntax syntax, bool library)
     {
@@ -580,7 +581,7 @@ public sealed class KernBinder
 
         if (receiver.Type.Primitive != default)
         {
-            var type = receiver.Type.ClrPrimitive;
+            var type = ClrReceiverType(receiver.Type, name);
             var members = type.GetMember(name.Text, MemberTypes.Property, BindingFlags.Public | BindingFlags.Instance);
             if (BindClrProperty(members, type, receiver, null, name, write) is { } property)
                 return property;
@@ -621,7 +622,7 @@ public sealed class KernBinder
 
         if (receiver.Type.Primitive != default)
         {
-            var type = receiver.Type.ClrPrimitive;
+            var type = ClrReceiverType(receiver.Type, index.Opening);
             var members = type.GetDefaultMembers();
             if (members.Length != 0)
             {
@@ -735,10 +736,12 @@ public sealed class KernBinder
             var code = ClrArgument(argument.Type, call.Arguments[0].Token);
             if (!printMethods.TryGetValue(code, out var method))
             {
-                method = BindClrMethod(typeof(Console), nameof(Console.WriteLine), [code], name.First, instance: false).Method;
+                var console = FindClrType("System.Console", name.First)
+                    ?? throw Error(name.First, "Missing .NET type 'System.Console'.");
+                method = BindClrMethod(console, nameof(Console.WriteLine), [code], name.First, instance: false).Method;
                 printMethods.Add(code, method);
             }
-            return new BoundClrCall(method, typeof(Console), null, [argument], KernType.Void, span);
+            return new BoundClrCall(method, method.DeclaringType!, null, [argument], KernType.Void, span);
         }
 
         var methodName = name.Suffix[^1];
@@ -777,7 +780,7 @@ public sealed class KernBinder
         if (receiver.Type.Aggregate is { IsStruct: true } || receiver.Type.Enum is not null || receiver.Type.ArrayDepth != 0)
             throw Error(name, $"Type '{receiver.Type}' has no method '{name.Text}'.");
 
-        return BindClrCall(call, name.Text, ClrReceiverType(receiver.Type), receiver, scope, depth);
+        return BindClrCall(call, name.Text, ClrReceiverType(receiver.Type, name), receiver, scope, depth);
     }
 
     private BoundRoutine? FindMethod(BoundAggregate? type, string name)
@@ -945,9 +948,10 @@ public sealed class KernBinder
                 var equal = token.Text == "==";
                 if (sameType && left.Type.Primitive == PrimitiveTypeCode.String)
                 {
-                    var (method, result) = BindClrMethod(typeof(string), nameof(string.Equals),
+                    var stringType = ClrReceiverType(left.Type, token);
+                    var (method, result) = BindClrMethod(stringType, nameof(string.Equals),
                         [PrimitiveTypeCode.String, PrimitiveTypeCode.String], token, instance: false);
-                    var call = new BoundClrCall(method, typeof(string), null, [left, right], result, span);
+                    var call = new BoundClrCall(method, stringType, null, [left, right], result, span);
                     return equal ? call : new BoundLogicalNot(call, span);
                 }
                 if (!numeric && !chars && !booleans && !(sameType && left.Type.Enum is not null))
@@ -1016,16 +1020,16 @@ public sealed class KernBinder
     private Type? FindClrType(string name, Token site)
     {
         var systemName = name.Contains('.') ? name : "System." + name;
-        var match = typeof(object).Assembly.GetType(systemName) ?? typeof(Console).Assembly.GetType(systemName);
+        var match = targetReferences ? null : typeof(object).Assembly.GetType(systemName) ?? typeof(Console).Assembly.GetType(systemName);
         if (!IsSupportedClrType(match))
             match = null;
         foreach (var assembly in references)
         {
-            var candidate = assembly.GetType(name);
+            var candidate = assembly.GetType(targetReferences ? systemName : name);
             // A forwarded type belongs to its defining assembly, not the forwarding reference.
-            if (!IsSupportedClrType(candidate) || candidate!.Assembly != assembly)
+            if (!IsSupportedClrType(candidate) || (!targetReferences && candidate!.Assembly != assembly))
                 continue;
-            if (match is not null)
+            if (match is not null && match != candidate)
                 throw Error(site, $"Ambiguous .NET type '{name}' in '{match.Assembly.FullName}' and '{assembly.FullName}'.");
             match = candidate;
         }
@@ -1036,7 +1040,8 @@ public sealed class KernBinder
 
     // Runtime and metadata-only Type objects cannot be compared across contexts.
     private static bool IsCoreAssembly(Type type) =>
-        type.Assembly == typeof(object).Assembly || type.Assembly.FullName == typeof(object).Assembly.FullName;
+        type.Assembly == typeof(object).Assembly || type.Assembly.FullName == typeof(object).Assembly.FullName ||
+        (type.Assembly.GetName().Name == "System.Runtime" && type.Assembly.GetName().GetPublicKeyToken() is { Length: > 0 } token && Convert.ToHexString(token) == "B03F5F7F11D50A3A");
 
     private static bool IsClrVoid(Type type) => type.FullName == "System.Void" && IsCoreAssembly(type);
 
@@ -1051,7 +1056,11 @@ public sealed class KernBinder
         _ => null,
     } : null;
 
-    private static Type ClrReceiverType(KernType type) => type.Aggregate is not null ? typeof(object) : type.ClrPrimitive;
+    private Type ClrReceiverType(KernType type, Token site)
+    {
+        var runtimeType = type.Aggregate is not null ? typeof(object) : type.ClrPrimitive;
+        return targetReferences ? FindClrType(runtimeType.FullName!, site) ?? throw Error(site, $"Missing .NET type '{runtimeType.FullName}'.") : runtimeType;
+    }
 
     private static BoundExpression RequireType(Token name, KernType expected, BoundExpression actual, string subject)
     {
@@ -1136,7 +1145,7 @@ public sealed class KernBinder
 
     private static CompilationException Error(Token token, string message) => Error(BoundSpan.From(token), message);
     private static CompilationException Error(BoundSpan span, string message) =>
-        new($"{span.Start.Line}:{span.Start.Column}: {message}");
+        new($"{SourceLocations.Format(span.Start)}{message}");
 
     private sealed record ClrSetter(MethodInfo Method, Type ReceiverType, BoundExpression? Receiver, BoundExpression? Index,
         KernType Type, BoundSpan Span) : BoundPlace(Type, Span);

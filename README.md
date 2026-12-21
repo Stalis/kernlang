@@ -23,6 +23,60 @@ kern --version
 
 `build` создаёт .NET DLL с CIL и `runtimeconfig.json`, а `run` сначала собирает программу и затем запускает её через `dotnet`. По умолчанию файлы помещаются в `./bin` относительно текущего каталога; `-o` или `--output` задаёт другой каталог. Повторная сборка заменяет одноимённые результаты. Для запуска нужна среда .NET 8. Имя сборки берётся из имени исходного файла.
 
+## Проект Kern для MSBuild
+
+Проект `.kernproj` собирает все файлы `.kern` в одном каталоге и его подкаталогах (кроме `bin` и `obj`) в одну сборку. Например, `App.kernproj`:
+
+```xml
+<Project Sdk="Kern.Sdk/0.1.0">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+  </PropertyGroup>
+</Project>
+```
+
+`OutputType` может быть `Exe` или `Library` (по умолчанию `Library`); имя сборки по умолчанию совпадает с именем проекта, его можно задать через `AssemblyName`. Пока поддерживается только `net8.0`.
+
+Соберите SDK из этого репозитория и добавьте полученный каталог пакетов в NuGet-источники проекта:
+
+```sh
+dotnet pack src/Kern.Sdk -o ./bin/packages
+```
+
+Например, в `NuGet.Config` рядом с `.kernproj` укажите абсолютный путь к `bin/packages` как дополнительный источник `Kern.Sdk`:
+
+```xml
+<configuration>
+  <packageSources>
+    <add key="kern-local" value="/absolute/path/to/kernlang/bin/packages" />
+  </packageSources>
+</configuration>
+```
+
+После этого:
+
+```sh
+dotnet build App.kernproj
+dotnet run --project App.kernproj  # для OutputType Exe
+dotnet clean App.kernproj
+```
+
+Пакет SDK включает нужную версию компилятора; отдельная установка `kern` для сборки проекта не требуется. Ручной выбор файлов возможен через `EnableDefaultKernItems=false` и элементы `KernCompile`.
+
+Зависимости задаются обычными элементами MSBuild:
+
+```xml
+<ItemGroup>
+  <PackageReference Include="Example.Package" Version="1.0.0" />
+  <ProjectReference Include="../Shared/Shared.csproj" />
+</ItemGroup>
+```
+
+SDK разрешает ссылки на пакеты и проекты Kern, C# и F#, а также стандартные сборки .NET для `net8.0`. Ссылку на библиотеку Kern можно добавить и из C# или F#. Доступность отдельных API зависит от ограничений CLR interop: внешние объектные типы, generic-типы и generic-методы пока не поддерживаются. Зависимости восстанавливаются стандартным NuGet restore, их runtime-версии выбирает .NET SDK.
+
+Несколько файлов можно собрать и без проекта: `kern build main.kern helpers.kern --assembly-name App`.
+
 Обычные функции `fn` принимают позиционные аргументы с объявленными типами. `: Тип` после списка параметров задаёт тип результата: функция завершается `return выражение`. Без аннотации функция не возвращает значение. Параметры нельзя переназначать, а точка входа объявляется как `fn main()` — без параметров и типа результата.
 
 ```kern

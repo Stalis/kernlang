@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <PackageId>Kern.Sdk</PackageId>
+    <Version>0.1.0</Version>
+    <IncludeBuildOutput>false</IncludeBuildOutput>
+    <SuppressDependenciesWhenPacking>true</SuppressDependenciesWhenPacking>
+    <NoWarn>$(NoWarn);NU5128</NoWarn>
+  </PropertyGroup>
+  <ItemGroup>
+    <None Include="Sdk/Sdk.props;Sdk/Sdk.targets" Pack="true" PackagePath="Sdk/" />
+    <ProjectReference Include="../Kern.Compiler/Kern.Compiler.csproj" ReferenceOutputAssembly="false" PrivateAssets="all" />
+  </ItemGroup>
+  <Target Name="PackKernCompiler" BeforeTargets="_GetPackageFiles">
+    <MSBuild Projects="../Kern.Compiler/Kern.Compiler.csproj" Targets="Build" Properties="Configuration=$(Configuration)" />
+    <ItemGroup>
+      <None Include="../Kern.Compiler/bin/$(Configuration)/net8.0/*.dll;../Kern.Compiler/bin/$(Configuration)/net8.0/*.json" Pack="true" PackagePath="tools/" />
+    </ItemGroup>
+  </Target>
+</Project>

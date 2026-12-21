@@ -11,7 +11,10 @@ return root.Parse(args).Invoke();
 
 static Command CreateCommand(string name, bool run)
 {
-    var source = new Argument<string>("source") { Description = "Kern source file to compile." };
+    var source = new Argument<string[]>("source") { Description = "Kern source files to compile.", Arity = ArgumentArity.ZeroOrMore };
+    var sourceList = new Option<string?>("--source-list") { Description = "File containing source paths, one per line.", Hidden = true };
+    var referenceList = new Option<string?>("--reference-list") { Description = "File containing compile-time reference paths.", Hidden = true };
+    var assemblyName = new Option<string?>("--assembly-name") { Description = "Name of the output assembly." };
     var output = new Option<string>("--output", "-o")
     {
         Description = "Directory for build output (default: ./bin).",
@@ -25,29 +28,48 @@ static Command CreateCommand(string name, bool run)
     var command = new Command(name, run ? "Build and run a Kern program." : "Build a Kern program or library.");
     command.Arguments.Add(source);
     command.Options.Add(output);
+    command.Options.Add(sourceList);
+    command.Options.Add(referenceList);
+    command.Options.Add(assemblyName);
     command.Options.Add(references);
     if (!run)
         command.Options.Add(library);
-    command.SetAction(result => Compile(result.GetValue(source)!, result.GetValue(output)!,
-        result.GetValue(references) ?? [], !run && result.GetValue(library), run));
+    command.SetAction(result => Compile(result.GetValue(source) ?? [], result.GetValue(sourceList), result.GetValue(assemblyName), result.GetValue(output)!,
+        result.GetValue(references) ?? [], result.GetValue(referenceList), !run && result.GetValue(library), run));
     return command;
 }
 
-static int Compile(string source, string outputPath, IReadOnlyList<string> references, bool library, bool run)
+static int Compile(string[] sources, string? sourceList, string? requestedName, string outputPath, IReadOnlyList<string> references, string? referenceList, bool library, bool run)
 {
     string? staging = null;
     try
     {
-        if (!File.Exists(source))
-            throw new FileNotFoundException($"Source file not found: {source}");
-        var name = Path.GetFileNameWithoutExtension(source);
-        if (name.Length == 0)
-            throw new ArgumentException("The source file must have a name before its extension.");
+        var paths = sources.Concat(sourceList is null ? [] : File.ReadAllLines(sourceList))
+            .Where(path => !string.IsNullOrWhiteSpace(path)).ToArray();
+        if (paths.Length == 0)
+            throw new ArgumentException("At least one source file is required.");
+        var name = requestedName ?? Path.GetFileNameWithoutExtension(paths[0]);
+        if (string.IsNullOrWhiteSpace(name) || name is "." or ".." || name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 ||
+            name.Contains('/') || name.Contains('\\'))
+            throw new ArgumentException("The assembly name must be a valid file name.");
 
-        using var reader = new StringReader(File.ReadAllText(source));
-        var syntax = new KernParser(new KernLexer(reader)).Parse();
-        using var assemblies = references.Count == 0 ? null : new AssemblyReferences(references, name);
-        var bound = KernBinder.Bind(syntax, library, assemblies?.Assemblies);
+        var units = new List<CompilationUnitSyntax>();
+        foreach (var source in paths)
+        {
+            if (!File.Exists(source))
+                throw new FileNotFoundException($"Source file not found: {source}");
+            using var reader = new StringReader(File.ReadAllText(source));
+            ITokenStream lexer = new KernLexer(reader);
+            if (paths.Length > 1 || sourceList is not null)
+                lexer = new FileTokenStream(lexer, source);
+            units.Add(new KernParser(lexer).Parse());
+        }
+        var syntax = new CompilationUnitSyntax(units.SelectMany(unit => unit.Functions).ToArray(),
+            units.SelectMany(unit => unit.Aggregates).ToArray(), units.SelectMany(unit => unit.Enums).ToArray(),
+            units.SelectMany(unit => unit.Interfaces).ToArray());
+        var compileReferences = referenceList is null ? references : File.ReadAllLines(referenceList).Where(path => !string.IsNullOrWhiteSpace(path)).ToArray();
+        using var assemblies = compileReferences.Count == 0 ? null : new AssemblyReferences(compileReferences, name, referenceList is not null);
+        var bound = KernBinder.Bind(syntax, library, assemblies?.Assemblies, referenceList is not null);
         var image = KernIlEmitter.Emit(bound, name);
 
         var output = Directory.CreateDirectory(outputPath).FullName;

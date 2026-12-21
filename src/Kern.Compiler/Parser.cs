@@ -47,7 +47,7 @@ public abstract class Parser(ITokenStream tokens)
         var token = Peek();
         var actual = token is null or { Kind: TokenKind.EOF } ? "end of input" : $"'{token.Value.Text}'";
         var position = token?.Position;
-        var where = position is null ? "" : $"{position.Line}:{position.Column}: ";
+        var where = position is null ? "" : SourceLocations.Format(position);
         return new ParseException(position, $"{where}Expected {expected}, found {actual}.");
     }
 
