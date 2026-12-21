@@ -1,4 +1,4 @@
-name: Build and test
+name: CI and release
 
 on:
   push:
@@ -17,6 +17,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
 
       - uses: actions/setup-dotnet@v4
         with:
@@ -36,6 +38,12 @@ jobs:
             exit 1
           fi
           echo "KERN_VERSION=$compiler_version" >> "$GITHUB_ENV"
+
+      - name: Verify release commit is on main
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        run: |
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main
 
       - name: Test lexer and parser
         run: |
@@ -72,9 +80,67 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  publish_nuget:
+    name: Publish packages to NuGet.org
+    needs: packages
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    concurrency:
+      group: kern-nuget-${{ github.ref }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Download tested packages
+        uses: actions/download-artifact@v4
+        with:
+          name: kern-packages-${{ github.sha }}
+          path: packages
+
+      - name: Verify release packages
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          version="${RELEASE_TAG#v}"
+          test -f "packages/Kern.Compiler.$version.nupkg"
+          test -f "packages/Kern.Sdk.$version.nupkg"
+
+      - name: Verify NuGet policy creator
+        shell: bash
+        env:
+          NUGET_USER: ${{ vars.NUGET_USER }}
+        run: |
+          if [[ -z "$NUGET_USER" ]]; then
+            echo "Set the NUGET_USER repository variable to the NuGet username that created the trusted publishing policy." >&2
+            exit 1
+          fi
+
+      - name: Authenticate to NuGet.org
+        id: nuget_login
+        uses: NuGet/login@v1
+        with:
+          user: ${{ vars.NUGET_USER }}
+
+      - name: Publish packages
+        shell: bash
+        env:
+          NUGET_API_KEY: ${{ steps.nuget_login.outputs.NUGET_API_KEY }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          version="${RELEASE_TAG#v}"
+          dotnet nuget push "packages/Kern.Compiler.$version.nupkg" --api-key "$NUGET_API_KEY" --source https://api.nuget.org/v3/index.json
+          dotnet nuget push "packages/Kern.Sdk.$version.nupkg" --api-key "$NUGET_API_KEY" --source https://api.nuget.org/v3/index.json
+
   release:
     name: Publish GitHub release
-    needs: packages
+    needs: [packages, publish_nuget]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     concurrency:
