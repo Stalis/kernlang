@@ -7,7 +7,7 @@ import tempfile
 import xml.sax.saxutils
 
 feed = str(Path(sys.argv[1]).resolve())
-sdk = "Kern.Sdk/" + os.environ.get("KERN_VERSION", "0.1.1")
+sdk = "Kern.Sdk/" + os.environ.get("KERN_VERSION", "0.1.5")
 with tempfile.TemporaryDirectory(prefix="kern sdk ") as temporary:
     root = Path(temporary)
     env = os.environ.copy()

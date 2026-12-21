@@ -21,7 +21,7 @@ with tempfile.TemporaryDirectory(prefix="kern cli ") as directory:
     assert "build" in invoke("--help", cwd=cwd).stdout
     assert "--output" in invoke("build", "--help", cwd=cwd).stdout
     assert "--reference" in invoke("run", "--help", cwd=cwd).stdout
-    assert os.environ.get("KERN_VERSION", "0.1.1") in invoke("--version", cwd=cwd).stdout
+    assert os.environ.get("KERN_VERSION", "0.1.5") in invoke("--version", cwd=cwd).stdout
     invoke("unknown", cwd=cwd, code=1)
     invoke("build", cwd=cwd, code=1)
     invoke("run", source, "--library", cwd=cwd, code=1)
