@@ -7,6 +7,7 @@ import tempfile
 import xml.sax.saxutils
 
 feed = str(Path(sys.argv[1]).resolve())
+sdk = "Kern.Sdk/" + os.environ.get("KERN_VERSION", "0.1.1")
 with tempfile.TemporaryDirectory(prefix="kern sdk ") as temporary:
     root = Path(temporary)
     env = os.environ.copy()
@@ -23,7 +24,7 @@ with tempfile.TemporaryDirectory(prefix="kern sdk ") as temporary:
         return result.stdout + result.stderr
 
     project = root / "App.kernproj"
-    project.write_text('<Project Sdk="Kern.Sdk/0.1.0"><PropertyGroup><OutputType>Exe</OutputType><AssemblyName>Demo</AssemblyName></PropertyGroup></Project>')
+    project.write_text('<Project Sdk="' + sdk + '"><PropertyGroup><OutputType>Exe</OutputType><AssemblyName>Demo</AssemblyName></PropertyGroup></Project>')
     (root / "main.kern").write_text('fn main() { print(answer()) }')
     other = root / "other.kern"
     other.write_text('fn answer(): i64 { return 42 }')
@@ -48,7 +49,7 @@ with tempfile.TemporaryDirectory(prefix="kern sdk ") as temporary:
     assert dotnet(str(assembly)).strip() == "43"
     dotnet("clean", str(project))
     assert not assembly.exists()
-    project.write_text('<Project Sdk="Kern.Sdk/0.1.0"><PropertyGroup><OutputType>Library</OutputType></PropertyGroup></Project>')
+    project.write_text('<Project Sdk="' + sdk + '"><PropertyGroup><OutputType>Library</OutputType></PropertyGroup></Project>')
     (root / "main.kern").unlink()
     dotnet("build", str(project))
     assert (root / "bin/Debug/net8.0/App.dll").exists()

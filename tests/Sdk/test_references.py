@@ -8,6 +8,7 @@ import zipfile
 from xml.sax.saxutils import escape
 
 feed = Path(sys.argv[1]).resolve()
+sdk = "Kern.Sdk/" + os.environ.get("KERN_VERSION", "0.1.1")
 with tempfile.TemporaryDirectory(prefix="kern references ") as tmp:
     root = Path(tmp).resolve()
     local = root / "feed"
@@ -40,7 +41,7 @@ with tempfile.TemporaryDirectory(prefix="kern references ") as tmp:
         return p
 
     def kern_project(path, references="", output="Library"):
-        return write(path, '<Project Sdk="Kern.Sdk/0.1.0"><PropertyGroup><OutputType>' + output + '</OutputType></PropertyGroup><ItemGroup>' + references + '</ItemGroup></Project>')
+        return write(path, '<Project Sdk="' + sdk + '"><PropertyGroup><OutputType>' + output + '</OutputType></PropertyGroup><ItemGroup>' + references + '</ItemGroup></Project>')
 
     # Both host languages consume a Kern library through ProjectReference.
     klib = kern_project("Klib/Klib.kernproj")

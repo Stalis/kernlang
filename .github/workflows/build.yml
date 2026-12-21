@@ -1,0 +1,114 @@
+name: Build and test
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  packages:
+    name: Build and test packages
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Check package versions
+        shell: bash
+        run: |
+          compiler_version="$(dotnet msbuild src/Kern.Compiler/Kern.Compiler.csproj -getProperty:Version)"
+          sdk_version="$(dotnet msbuild src/Kern.Sdk/Kern.Sdk.csproj -getProperty:Version)"
+          if [[ "$compiler_version" != "$sdk_version" ]]; then
+            echo "Compiler version $compiler_version does not match SDK version $sdk_version" >&2
+            exit 1
+          fi
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "v$compiler_version" ]]; then
+            echo "Tag $GITHUB_REF_NAME does not match package version $compiler_version" >&2
+            exit 1
+          fi
+          echo "KERN_VERSION=$compiler_version" >> "$GITHUB_ENV"
+
+      - name: Test lexer and parser
+        run: |
+          dotnet run --project tests/Lexer/Lexer.csproj --configuration Release
+          dotnet run --project tests/Parser/Parser.csproj --configuration Release
+
+      - name: Test compiler end to end
+        run: dotnet msbuild tests/HelloWorld/HelloWorld.proj
+
+      - name: Build tool and SDK packages
+        run: |
+          dotnet pack src/Kern.Compiler/Kern.Compiler.csproj --configuration Release --output "$GITHUB_WORKSPACE/artifacts/packages"
+          dotnet pack src/Kern.Sdk/Kern.Sdk.csproj --configuration Release --output "$GITHUB_WORKSPACE/artifacts/packages"
+
+      - name: Install and test packaged tool
+        shell: bash
+        run: |
+          cat > "$GITHUB_WORKSPACE/artifacts/NuGet.Config" <<'CONFIG'
+          <configuration><packageSources><clear /><add key="local" value="./packages" /></packageSources></configuration>
+          CONFIG
+          dotnet tool install Kern.Compiler --tool-path "$RUNNER_TEMP/kern-tool" --version "$KERN_VERSION" --configfile "$GITHUB_WORKSPACE/artifacts/NuGet.Config"
+          python3 tests/Cli/test_cli.py "$RUNNER_TEMP/kern-tool/kern"
+
+      - name: Test packaged SDK and .NET interop
+        run: |
+          python3 tests/Sdk/test_sdk.py "$GITHUB_WORKSPACE/artifacts/packages"
+          python3 tests/Sdk/test_references.py "$GITHUB_WORKSPACE/artifacts/packages"
+
+      - name: Upload NuGet packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: kern-packages-${{ github.sha }}
+          path: artifacts/packages/*.nupkg
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    name: Publish GitHub release
+    needs: packages
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    concurrency:
+      group: kern-release-${{ github.ref }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - name: Download tested packages
+        uses: actions/download-artifact@v4
+        with:
+          name: kern-packages-${{ github.sha }}
+          path: packages
+
+      - name: Publish release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          version="${RELEASE_TAG#v}"
+          compiler="Kern.Compiler.$version.nupkg"
+          sdk="Kern.Sdk.$version.nupkg"
+          test -f "packages/$compiler"
+          test -f "packages/$sdk"
+          (cd packages && sha256sum "$compiler" "$sdk" > SHA256SUMS.txt)
+          if gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft > "$RUNNER_TEMP/kern-release-state"; then
+            if [[ "$(cat "$RUNNER_TEMP/kern-release-state")" != true ]]; then
+              echo "Release $RELEASE_TAG is already published; refusing to replace its assets." >&2
+              exit 1
+            fi
+            gh release upload "$RELEASE_TAG" "packages/$compiler" "packages/$sdk" packages/SHA256SUMS.txt --clobber
+          else
+            gh release create "$RELEASE_TAG" "packages/$compiler" "packages/$sdk" packages/SHA256SUMS.txt --draft --verify-tag --title "Kern $version" --generate-notes
+          fi
+          gh release edit "$RELEASE_TAG" --draft=false
