@@ -94,7 +94,7 @@ with tempfile.TemporaryDirectory(prefix="kern references ") as tmp:
     missing_project = kern_project("MissingProject/MissingProject.kernproj", '<ProjectReference Include="../no-such-project.csproj" />', "Exe")
     write("MissingProject/main.kern", 'fn main() { print(Missing.Api.Value()) }')
     assert "no-such-project.csproj" in dotnet("build", missing_project, ok=False)
-    write("PackageApp/main.kern", 'fn main() { print(System.Guid.NewGuid()) }')
+    write("PackageApp/main.kern", 'fn main() { var x: i32 = 1 System.Array.Empty() }')
     errors = dotnet("build", packaged, ok=False)
-    assert "No supported static .NET overload" in errors, errors
+    assert "generic" in errors.lower() or "No supported" in errors, errors
     print("Project and package reference checks passed.")

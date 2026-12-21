@@ -1,8 +1,78 @@
+#nullable enable
+using System;
+
 namespace Foreign;
 
 public static class Arithmetic
 {
+    static Arithmetic()
+    {
+        // Must NEVER run during Kern compilation.
+        var marker = Environment.GetEnvironmentVariable("KERN_CTOR_MARKER");
+        if (!string.IsNullOrEmpty(marker))
+            System.IO.File.WriteAllText(marker, "EXECUTED");
+    }
+
     public static int Increment(int value) => value + 1;
     public static int Initial => 41;
-    public static void RejectNegative(int value) => System.ArgumentOutOfRangeException.ThrowIfNegative(value);
+    public static void RejectNegative(int value) => ArgumentOutOfRangeException.ThrowIfNegative(value);
+    public static string EchoNonNull(string value) => value;
+    public static string? MaybeEcho(string? value) => value;
+    public static int[] DoubleAll(int[] values)
+    {
+        var result = new int[values.Length];
+        for (var i = 0; i < values.Length; i++)
+            result[i] = values[i] * 2;
+        return result;
+    }
+
+    // Unsupported signatures for diagnostics verification:
+    public static void TakeRef(ref int value) => value++;
+    public static T Identity<T>(T value) => value;
+    public static void TakeSpan(Span<byte> data) { }
+}
+
+public interface IGreeter
+{
+    string Greet(string name);
+}
+
+public abstract class WidgetBase
+{
+    protected int Seed;
+    protected WidgetBase(int seed) { Seed = seed; }
+    public abstract string Label();
+    public virtual int Compute(int value) => Seed + value;
+}
+
+public class CounterBox
+{
+    public int Count;
+    public CounterBox(int initial) { Count = initial; }
+    public int Value => Count;
+    public int Add(int delta)
+    {
+        Count += delta;
+        return Count;
+    }
+}
+
+public struct ForeignPoint
+{
+    public int X;
+    public int Y;
+    public ForeignPoint(int x, int y) { X = x; Y = y; }
+    public int Sum() => X + Y;
+}
+
+public enum ForeignMode
+{
+    Off = 0,
+    On = 5,
+}
+
+#nullable disable
+public static class LegacyApi
+{
+    public static string Unannotated(string value) => value;
 }

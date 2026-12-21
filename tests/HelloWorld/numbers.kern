@@ -1,0 +1,41 @@
+enum Status { Idle = 0, Running = 5 }
+
+fn main() {
+    var a: i8 = -128
+    var b: u8 = 255
+    var c: i16 = -32768
+    var d: u16 = 65535
+    var e: i32 = 42
+    var f: u32 = 4294967295
+    var g: i64 = -9223372036854775808
+    var h: u64 = 18446744073709551615
+    var s: f32 = 1.5
+    var dbl: f64 = 2.25
+
+    print(a)
+    print(b)
+    print(c)
+    print(d)
+    print(e)
+    print(f)
+    print(g)
+    print(h)
+    print(s)
+    print(dbl)
+
+    var widened: i64 = e as i64
+    var narrowed: i8 = e as i8
+    var uval: u8 = 10
+    var urem: u8 = (25 as u8) % uval
+    print(widened)
+    print(narrowed)
+    print(urem)
+    print((10 as u32) > (2 as u32))
+    print((s as f64) + dbl == 3.75)
+
+    var st = Status.Running
+    var code: i32 = st as i32
+    var back: Status = code as Status
+    print(code)
+    print(back == Status.Running)
+}

@@ -4,8 +4,55 @@ fn answer(): Int32 {
     return Foreign.Arithmetic.Increment(initial)
 }
 
+fn nonNullText(s: string): string {
+    return Foreign.Arithmetic.EchoNonNull(s)
+}
+
+fn maybeText(s: string?): string? {
+    return Foreign.Arithmetic.MaybeEcho(s)
+}
+
+fn nullableInt(n: i32?): i32? {
+    return n
+}
+
+fn doubleSum(): i32 {
+    var items = new i32[2]
+    items[0] = 10
+    items[1] = 11
+    var doubled = Foreign.Arithmetic.DoubleAll(items)
+    return doubled[0] + doubled[1]
+}
+
+fn boxTotal(): i32 {
+    var box = new Foreign.CounterBox(40)
+    box.Count = box.Count + 1
+    return box.Add(1)
+}
+
+fn pointSum(): i32 {
+    var pt = new Foreign.ForeignPoint(19, 23)
+    return pt.Sum()
+}
+
+fn isModeOn(): bool {
+    return Foreign.ForeignMode.On == Foreign.ForeignMode.On
+}
+
 enum State { Ready = 42 }
 struct Box { public state: State }
 class Counter {
     public fn read(): Int32 { return answer() }
+}
+
+class KernGreeter: Foreign.IGreeter {
+    public fn Greet(name: string): string {
+        return System.String.Concat("Hello, ", name)
+    }
+}
+
+class KernWidget: Foreign.WidgetBase {
+    init(seed: i32): base(seed) {}
+    public override fn Label(): string { return "kern-widget" }
+    public override fn Compute(value: i32): i32 { return self.Seed + value + 10 }
 }

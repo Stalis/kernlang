@@ -90,7 +90,7 @@ Equal("System.String", item.Fields[0].Type.ToString());
 Equal(MemberVisibility.Public, item.Fields[0].Visibility);
 Equal(MemberVisibility.Private, item.Fields[1].Visibility);
 Equal(MemberVisibility.Protected, item.Fields[2].Visibility);
-Equal("Item", fieldClass.Aggregates[1].Bases.Single().Text);
+Equal("Item", fieldClass.Aggregates[1].Bases.Single().ToString());
 var target = (NameSyntax)((AssignmentSyntax)item.Constructor!.Body.Single()).Target;
 Equal("self.count", target.Name.ToString());
 var fieldPrint = ((CallStatementSyntax)fieldClass.Functions.Single().Body.Single()).Call;
@@ -273,8 +273,10 @@ ExpectBindingError("fn main() { var s = \"x\" print(s[false]) }",
     "1:32: No supported CLR indexer on 'System.String' accepts Boolean.");
 ExpectBindingError("fn main() { System.Environment.ExitCode = true }",
     "1:32: CLR member 'ExitCode' requires Int32, found Boolean.");
-ExpectBindingError("fn main() { var x = System.Console.Out }",
-    "1:36: CLR property 'System.Console.Out' has an unsupported signature.");
+// System.Console.Out returns System.IO.TextWriter, now imported as an external CLR class.
+var consoleOutProgram = KernBinder.Bind(Parse("fn main() { var x = System.Console.Out }"));
+var consoleOutDecl = (BoundDeclaration)consoleOutProgram.EntryPoint!.Body.Single();
+Equal(typeof(TextWriter).FullName, consoleOutDecl.Variable.Type.ClrType?.FullName);
 var indexProgram = KernBinder.Bind(Parse("""
     fn main() {}
     fn at(text: string, index: Int32): char { return text[index] }
@@ -285,6 +287,74 @@ Equal('x', at.Invoke(null, ["x", 0]));
 ExpectInvocationError<IndexOutOfRangeException>(at, ["x", -1]);
 ExpectInvocationError<IndexOutOfRangeException>(at, ["x", 1]);
 Console.WriteLine("CLR property and indexer checks passed.");
+
+// Issue #1: modules, namespaces, mutual imports, aliasing, ambiguity, and entry points.
+var moduleA = Parse("""
+    module Alpha
+    import Beta
+    class Item { public value: i32 init(v: i32) { self.value = v } }
+    fn makeFromBeta(v: i32): Beta.Item { return new Beta.Item(v + 1) }
+    fn shared(): i32 { return 10 }
+    """);
+var moduleB = Parse("""
+    module Beta
+    import Alpha
+    class Item { public value: i32 init(v: i32) { self.value = v } }
+    fn makeFromAlpha(v: i32): Alpha.Item { return new Alpha.Item(v + 2) }
+    fn shared(): i32 { return 20 }
+    """);
+var moduleApp = Parse("""
+    module App
+    import Alpha
+    import Beta as B
+    fn run(): i32 {
+        var a = Alpha.makeFromBeta(1)
+        var b = B.makeFromAlpha(2)
+        return a.value + b.value + Alpha.shared() + B.shared()
+    }
+    fn main() {}
+    """);
+var moduleProgram = KernBinder.BindUnits([moduleA, moduleB, moduleApp], library: false);
+var moduleImage = KernIlEmitter.Emit(moduleProgram, "ModulesTest");
+var moduleAsm = System.Reflection.Assembly.Load(moduleImage.ToArray());
+var alphaItemType = moduleAsm.GetType("Alpha.Item", throwOnError: true)!;
+var betaItemType = moduleAsm.GetType("Beta.Item", throwOnError: true)!;
+if (alphaItemType == betaItemType)
+    throw new InvalidOperationException("Expected distinct CLR types for Alpha.Item and Beta.Item.");
+var appModuleType = moduleAsm.GetType("App.Module", throwOnError: true)!;
+Equal(36, appModuleType.GetMethod("run")!.Invoke(null, null));
+
+ExpectMultiBindingError([moduleA, moduleB, Parse("module App\nimport Alpha\nimport Beta\nfn main() { var x = new Item(1) }")],
+    "4:25: Ambiguous type 'Item' imported from modules 'Alpha' and 'Beta'.");
+ExpectMultiBindingError([moduleA, moduleB, Parse("module App\nimport Alpha\nimport Beta\nfn main() { print(shared()) }")],
+    "4:19: Ambiguous function 'shared' imported from modules 'Alpha' and 'Beta'.");
+ExpectMultiBindingError([Parse("module A\nfn main() {}"), Parse("module B\nfn main() {}")],
+    "2:4: Multiple entry points 'main' found in modules 'A' and 'B'.");
+ExpectMultiBindingError([Parse("module A\nimport Missing.Module\nfn main() {}")],
+    "2:1: Unknown module or namespace 'Missing.Module'.");
+Console.WriteLine("Module and import checks passed.");
+
+// Issue #3: checked arithmetic overflow, unary negation overflow, explicit numeric & null checks.
+var overflowProgram = KernBinder.Bind(Parse("""
+    fn main() {}
+    fn addI32(a: i32, b: i32): i32 { return a + b }
+    fn mulU8(a: u8, b: u8): u8 { return a * b }
+    fn negI8(a: i8): i8 { return -a }
+    fn narrowToU8(a: i32): u8 { return a as u8 }
+    fn forceNonNull(s: string?): string { return s as string }
+    fn unwrapInt(n: i32?): i32 { return n as i32 }
+    """));
+var overflowImage = KernIlEmitter.Emit(overflowProgram, "OverflowTest");
+var overflowMethods = System.Reflection.Assembly.Load(overflowImage.ToArray()).EntryPoint!.DeclaringType!;
+ExpectInvocationError<OverflowException>(overflowMethods.GetMethod("addI32")!, [int.MaxValue, 1]);
+ExpectInvocationError<OverflowException>(overflowMethods.GetMethod("mulU8")!, [(byte)20, (byte)20]);
+ExpectInvocationError<OverflowException>(overflowMethods.GetMethod("negI8")!, [sbyte.MinValue]);
+ExpectInvocationError<OverflowException>(overflowMethods.GetMethod("narrowToU8")!, [-1]);
+ExpectInvocationError<OverflowException>(overflowMethods.GetMethod("narrowToU8")!, [256]);
+ExpectInvocationError<NullReferenceException>(overflowMethods.GetMethod("forceNonNull")!, [null]);
+ExpectInvocationError<InvalidOperationException>(overflowMethods.GetMethod("unwrapInt")!, [null]);
+Equal(42, overflowMethods.GetMethod("unwrapInt")!.Invoke(null, [42]));
+Console.WriteLine("Checked arithmetic and null-check runtime checks passed.");
 
 static void ExpectInvocationError<T>(System.Reflection.MethodInfo method, object?[] arguments) where T : Exception
 {
@@ -335,6 +405,21 @@ static void ExpectBindingError(string source, string message)
     }
 
     throw new InvalidOperationException($"Expected a binding error for {source}.");
+}
+
+static void ExpectMultiBindingError(IReadOnlyList<CompilationUnitSyntax> units, string message)
+{
+    try
+    {
+        KernBinder.BindUnits(units, library: false);
+    }
+    catch (CompilationException error)
+    {
+        Equal(message, error.Message);
+        return;
+    }
+
+    throw new InvalidOperationException($"Expected a binding error: {message}");
 }
 
 static void Equal<T>(T expected, T actual)
