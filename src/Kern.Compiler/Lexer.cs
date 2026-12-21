@@ -22,6 +22,7 @@ public enum TokenKind
     Colon,
     Semicolon,
     Dot,
+    Question,
     Operator,
     Comment,
     BadToken,

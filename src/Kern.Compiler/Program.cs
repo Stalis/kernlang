@@ -64,12 +64,9 @@ static int Compile(string[] sources, string? sourceList, string? requestedName, 
                 lexer = new FileTokenStream(lexer, source);
             units.Add(new KernParser(lexer).Parse());
         }
-        var syntax = new CompilationUnitSyntax(units.SelectMany(unit => unit.Functions).ToArray(),
-            units.SelectMany(unit => unit.Aggregates).ToArray(), units.SelectMany(unit => unit.Enums).ToArray(),
-            units.SelectMany(unit => unit.Interfaces).ToArray());
         var compileReferences = referenceList is null ? references : File.ReadAllLines(referenceList).Where(path => !string.IsNullOrWhiteSpace(path)).ToArray();
         using var assemblies = compileReferences.Count == 0 ? null : new AssemblyReferences(compileReferences, name, referenceList is not null);
-        var bound = KernBinder.Bind(syntax, library, assemblies?.Assemblies, referenceList is not null);
+        var bound = KernBinder.BindUnits(units, library, assemblies?.Assemblies, referenceList is not null);
         var image = KernIlEmitter.Emit(bound, name);
 
         var output = Directory.CreateDirectory(outputPath).FullName;

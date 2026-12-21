@@ -7,12 +7,34 @@ public sealed class KernParser(ITokenStream tokens) : Parser(tokens)
 
     public CompilationUnitSyntax Parse()
     {
+        ModuleDeclarationSyntax? module = null;
+        if (Peek() is { Kind: TokenKind.Keyword, Text: "module" } moduleKeyword)
+        {
+            Read();
+            module = new ModuleDeclarationSyntax(moduleKeyword, ParseName(Expect(TokenKind.Identifier)));
+            TryRead(TokenKind.Semicolon);
+        }
+
+        var imports = new List<ImportSyntax>();
+        while (Peek() is { Kind: TokenKind.Keyword, Text: "import" } importKeyword)
+        {
+            Read();
+            var target = ParseName(Expect(TokenKind.Identifier));
+            Token? alias = TryRead(TokenKind.Keyword, "as") ? Expect(TokenKind.Identifier) : null;
+            TryRead(TokenKind.Semicolon);
+            imports.Add(new ImportSyntax(importKeyword, target, alias));
+        }
+
         var functions = new List<FunctionSyntax>();
         var aggregates = new List<AggregateSyntax>();
         var enums = new List<EnumSyntax>();
         var interfaces = new List<InterfaceSyntax>();
         while (!IsEnd)
         {
+            if (Peek() is { Kind: TokenKind.Keyword, Text: "module" })
+                throw Unexpected("a top-level declaration ('module' must appear first and only once)");
+            if (Peek() is { Kind: TokenKind.Keyword, Text: "import" })
+                throw Unexpected("a top-level declaration ('import' must appear before declarations)");
             if (TryRead(TokenKind.Keyword, "class"))
                 aggregates.Add(ParseAggregate(isStruct: false));
             else if (TryRead(TokenKind.Keyword, "struct"))
@@ -25,7 +47,7 @@ public sealed class KernParser(ITokenStream tokens) : Parser(tokens)
                 functions.Add(ParseFunction());
         }
 
-        return new CompilationUnitSyntax(functions, aggregates, enums, interfaces);
+        return new CompilationUnitSyntax(functions, aggregates, enums, interfaces, module, imports);
     }
 
     private FunctionSyntax ParseFunction()
@@ -40,11 +62,11 @@ public sealed class KernParser(ITokenStream tokens) : Parser(tokens)
     private AggregateSyntax ParseAggregate(bool isStruct)
     {
         var name = Expect(TokenKind.Identifier);
-        var bases = new List<Token>();
+        var bases = new List<QualifiedName>();
         if (TryRead(TokenKind.Colon))
         {
             do
-                bases.Add(Expect(TokenKind.Identifier));
+                bases.Add(ParseName(Expect(TokenKind.Identifier)));
             while (TryRead(TokenKind.Comma));
         }
         Expect(TokenKind.LeftBrace, "{");
@@ -278,15 +300,20 @@ public sealed class KernParser(ITokenStream tokens) : Parser(tokens)
     private TypeSyntax ParseType()
     {
         var name = ParseName(Expect(TokenKind.Identifier));
+        var elementNullable = TryRead(TokenKind.Question);
         var arrayDepth = 0;
+        var arrayNullable = false;
         while (Peek() is { Kind: TokenKind.LeftBracket })
         {
             if (++arrayDepth > MaxArrayDepth)
                 throw Unexpected("a type within the array nesting limit");
             Read();
             Expect(TokenKind.RightBracket, "]");
+            arrayNullable = TryRead(TokenKind.Question);
         }
-        return new TypeSyntax(name, arrayDepth);
+        return arrayDepth == 0
+            ? new TypeSyntax(name, 0, elementNullable, false)
+            : new TypeSyntax(name, arrayDepth, arrayNullable, elementNullable);
     }
 
     private ExpressionSyntax ParseNew(int depth)
@@ -382,7 +409,7 @@ public sealed class KernParser(ITokenStream tokens) : Parser(tokens)
             left = ParseNamedExpression(identifier, depth);
         }
         else if (Peek() is { } atom && (atom.Kind is TokenKind.LiteralNumber or TokenKind.LiteralString or TokenKind.LiteralChar ||
-            atom is { Kind: TokenKind.Keyword, Text: "true" or "false" }))
+            atom is { Kind: TokenKind.Keyword, Text: "true" or "false" or "null" }))
         {
             Read();
             left = new AtomSyntax(atom);
@@ -394,8 +421,19 @@ public sealed class KernParser(ITokenStream tokens) : Parser(tokens)
 
         left = ParsePostfix(left, depth);
 
-        while (Peek() is { Kind: TokenKind.Operator } op)
+        while (Peek() is { } op)
         {
+            if (op is { Kind: TokenKind.Keyword, Text: "as" })
+            {
+                if (7 < minimumPrecedence)
+                    break;
+                Read();
+                left = new CastSyntax(left, op, ParseType());
+                left = ParsePostfix(left, depth);
+                continue;
+            }
+            if (op.Kind != TokenKind.Operator)
+                break;
             var precedence = op.Text switch
             {
                 "||" => 1,
@@ -418,10 +456,13 @@ public sealed class KernParser(ITokenStream tokens) : Parser(tokens)
 }
 
 public sealed record CompilationUnitSyntax(IReadOnlyList<FunctionSyntax> Functions, IReadOnlyList<AggregateSyntax> Aggregates,
-    IReadOnlyList<EnumSyntax> Enums, IReadOnlyList<InterfaceSyntax> Interfaces);
+    IReadOnlyList<EnumSyntax> Enums, IReadOnlyList<InterfaceSyntax> Interfaces,
+    ModuleDeclarationSyntax? Module = null, IReadOnlyList<ImportSyntax>? Imports = null);
+public sealed record ModuleDeclarationSyntax(Token Keyword, QualifiedName Name);
+public sealed record ImportSyntax(Token Keyword, QualifiedName Target, Token? Alias);
 public sealed record FunctionSyntax(Token Name, IReadOnlyList<ParameterSyntax> Parameters, TypeSyntax? ReturnType,
     IReadOnlyList<StatementSyntax> Body);
-public sealed record AggregateSyntax(Token Name, bool IsStruct, IReadOnlyList<Token> Bases, IReadOnlyList<FieldSyntax> Fields, ConstructorSyntax? Constructor,
+public sealed record AggregateSyntax(Token Name, bool IsStruct, IReadOnlyList<QualifiedName> Bases, IReadOnlyList<FieldSyntax> Fields, ConstructorSyntax? Constructor,
     IReadOnlyList<MethodSyntax> Methods);
 public sealed record EnumSyntax(Token Name, IReadOnlyList<EnumMemberSyntax> Members);
 public sealed record EnumMemberSyntax(Token Name, Token? Value, bool Negative);
@@ -466,10 +507,21 @@ public sealed record MemberCallSyntax(ExpressionSyntax Receiver, Token Method, I
     : InvocationSyntax(Method, Arguments);
 public sealed record UnarySyntax(Token Token, ExpressionSyntax Operand) : ExpressionSyntax(Token);
 public sealed record BinarySyntax(ExpressionSyntax Left, Token Token, ExpressionSyntax Right) : ExpressionSyntax(Token);
+public sealed record CastSyntax(ExpressionSyntax Operand, Token Keyword, TypeSyntax TargetType) : ExpressionSyntax(Keyword);
 
-public readonly record struct TypeSyntax(QualifiedName Name, int ArrayDepth)
+public readonly record struct TypeSyntax(QualifiedName Name, int ArrayDepth, bool IsNullable = false, bool ElementIsNullable = false)
 {
-    public override string ToString() => Name + string.Concat(Enumerable.Repeat("[]", ArrayDepth));
+    public override string ToString()
+    {
+        var text = Name.ToString();
+        if (ArrayDepth > 0)
+        {
+            if (ElementIsNullable)
+                text += "?";
+            text += string.Concat(Enumerable.Repeat("[]", ArrayDepth));
+        }
+        return IsNullable ? text + "?" : text;
+    }
 }
 
 public sealed record QualifiedName(Token First, IReadOnlyList<Token> Suffix)

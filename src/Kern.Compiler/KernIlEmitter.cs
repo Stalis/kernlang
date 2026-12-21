@@ -11,100 +11,208 @@ public sealed class KernIlEmitter : IlEmitter
     private readonly Dictionary<BoundEnum, TypeDefinitionHandle> enumTypes = new();
     private readonly Dictionary<BoundInterface, TypeDefinitionHandle> interfaceTypes = new();
     private readonly Dictionary<BoundField, FieldDefinitionHandle> fields = new();
-    private readonly Dictionary<MethodInfo, MemberReferenceHandle> methodReferences = new();
+    private readonly Dictionary<BoundModule, (string? Namespace, string TypeName, bool IsPublic)> moduleTypes = new();
+    private readonly string assemblyName;
+    private readonly bool library;
 
-    private KernIlEmitter(string assemblyName, bool library) : base(assemblyName, library) { }
+    private KernIlEmitter(string assemblyName, bool library) : base(assemblyName, library, customDefaultModule: true)
+    {
+        this.assemblyName = assemblyName;
+        this.library = library;
+    }
 
     public static BlobBuilder Emit(BoundProgram program, string assemblyName) =>
         new KernIlEmitter(assemblyName, program.EntryPoint is null).EmitProgram(program);
 
     private BlobBuilder EmitProgram(BoundProgram program)
     {
-        var nextMethod = 1;
-        foreach (var function in program.Functions)
-            methods.Add(function, MetadataTokens.MethodDefinitionHandle(nextMethod++));
+        var modules = program.Modules.Count > 0
+            ? program.Modules
+            : [new BoundModule(null, program.Functions, program.Aggregates, program.Enums, program.Interfaces)];
 
-        // TypeDef and MethodDef rows follow declaration order, including forward references.
-        foreach (var type in program.Aggregates)
+        // Reserve TypeDef and MethodDef rows in exact emission order, including forward references.
+        var nextType = 0;
+        var nextMethod = 1;
+        foreach (var module in modules)
         {
-            types.Add(type, GetNextTypeDefinition(types.Count));
-            methods.Add(type.Constructor, MetadataTokens.MethodDefinitionHandle(nextMethod++));
-            foreach (var method in type.Methods)
-                methods.Add(method, MetadataTokens.MethodDefinitionHandle(nextMethod++));
+            var typeName = module.Name is null
+                ? (library ? assemblyName : "<KernProgram>")
+                : (module.Aggregates.Any(t => t.Name == "Module") ||
+                   module.Enums.Any(t => t.Name == "Module") ||
+                   module.Interfaces.Any(t => t.Name == "Module") ? "__Module" : "Module");
+            var ns = module.Name is null ? (library ? "Kern" : null) : module.Name;
+            var isPublic = module.Name is not null || library;
+            moduleTypes.Add(module, (ns, typeName, isPublic));
+            nextType++;
+            foreach (var function in module.Functions)
+                methods.Add(function, MetadataTokens.MethodDefinitionHandle(nextMethod++));
         }
 
-        foreach (var type in program.Enums)
-            enumTypes.Add(type, GetNextTypeDefinition(types.Count + enumTypes.Count));
+        foreach (var module in modules)
+        {
+            foreach (var type in module.Aggregates)
+            {
+                types.Add(type, GetNextTypeDefinition(nextType++));
+                methods.Add(type.Constructor, MetadataTokens.MethodDefinitionHandle(nextMethod++));
+                foreach (var method in type.Methods)
+                    methods.Add(method, MetadataTokens.MethodDefinitionHandle(nextMethod++));
+            }
+        }
+
+        foreach (var module in modules)
+        {
+            foreach (var type in module.Enums)
+                enumTypes.Add(type, GetNextTypeDefinition(nextType++));
+        }
 
         var firstInterfaceMethod = nextMethod;
-        foreach (var contract in program.Interfaces)
+        foreach (var module in modules)
         {
-            interfaceTypes.Add(contract, GetNextTypeDefinition(types.Count + enumTypes.Count + interfaceTypes.Count));
-            foreach (var method in contract.Methods.Values)
-                methods.Add(method, MetadataTokens.MethodDefinitionHandle(nextMethod++));
+            foreach (var contract in module.Interfaces)
+            {
+                interfaceTypes.Add(contract, GetNextTypeDefinition(nextType++));
+                foreach (var method in contract.Methods.Values)
+                    methods.Add(method, MetadataTokens.MethodDefinitionHandle(nextMethod++));
+            }
         }
 
+        // Emit TypeDefs: module static classes first (matching reserved row order).
+        var methodCursor = 1;
         var firstField = 1;
-        foreach (var type in program.Aggregates)
+        foreach (var module in modules)
         {
-            var baseType = type.BaseClass is { } parent ? types[parent] : default;
-            DefineAggregate(type.Name, methods[type.Constructor], MetadataTokens.FieldDefinitionHandle(firstField), baseType, type.IsStruct);
-            firstField += type.Fields.Count;
-        }
-
-        foreach (var type in program.Aggregates)
-        {
-            foreach (var field in type.Fields)
-            {
-                var access = field.Visibility switch
-                {
-                    MemberVisibility.Public => FieldAttributes.Public,
-                    MemberVisibility.Protected => FieldAttributes.Family,
-                    _ => FieldAttributes.Private,
-                };
-                fields.Add(field, DefineField(field.Name, ToSlot(field.Type), access));
-            }
-        }
-
-        foreach (var type in program.Enums)
-        {
-            DefineEnum(type.Name, enumTypes[type], MetadataTokens.MethodDefinitionHandle(firstInterfaceMethod),
-                MetadataTokens.FieldDefinitionHandle(firstField), type.Members);
-            firstField += 1 + type.Members.Count;
-        }
-        var interfaceMethodRow = firstInterfaceMethod;
-        foreach (var contract in program.Interfaces)
-        {
-            DefineInterface(contract.Name, MetadataTokens.MethodDefinitionHandle(interfaceMethodRow),
+            var (ns, typeName, isPublic) = moduleTypes[module];
+            DefineStaticClass(ns, typeName, isPublic, MetadataTokens.MethodDefinitionHandle(methodCursor),
                 MetadataTokens.FieldDefinitionHandle(firstField));
-            interfaceMethodRow += contract.Methods.Count;
+            methodCursor += module.Functions.Count;
         }
-        foreach (var type in program.Aggregates)
+
+        foreach (var module in modules)
         {
-            if (type.Interfaces.Count == 1)
-                ImplementInterface(types[type], interfaceTypes[type.Interfaces[0]]);
-            else if (type.Interfaces.Count > 1)
+            foreach (var type in module.Aggregates)
             {
-                foreach (var contract in type.Interfaces.OrderBy(contract => MetadataTokens.GetRowNumber(interfaceTypes[contract])))
-                    ImplementInterface(types[type], interfaceTypes[contract]);
+                EntityHandle baseHandle = type.BaseClass is { } parent
+                    ? types[parent]
+                    : type.ClrBaseClass is { } clrParent ? ReferenceType(clrParent) : default;
+                DefineAggregate(type.Name, methods[type.Constructor], MetadataTokens.FieldDefinitionHandle(firstField),
+                    baseHandle, type.IsStruct, type.Namespace);
+                firstField += type.Fields.Count;
             }
         }
 
-        foreach (var function in program.Functions)
-            EmitRoutine(function);
-        foreach (var type in program.Aggregates)
+        foreach (var module in modules)
         {
-            EmitRoutine(type.Constructor);
-            foreach (var method in type.Methods)
-                EmitRoutine(method);
+            foreach (var type in module.Aggregates)
+            {
+                foreach (var field in type.Fields)
+                {
+                    var access = field.Visibility switch
+                    {
+                        MemberVisibility.Public => FieldAttributes.Public,
+                        MemberVisibility.Protected => FieldAttributes.Family,
+                        _ => FieldAttributes.Private,
+                    };
+                    var handle = DefineField(field.Name, ToSlot(field.Type), access);
+                    fields.Add(field, handle);
+                    EmitNullableMetadata(handle, field.Type);
+                }
+            }
         }
-        foreach (var contract in program.Interfaces)
+
+        foreach (var module in modules)
         {
-            foreach (var method in contract.Methods.Values)
-                DefineInterfaceMethod(method.Name, GetParameters(method), method.Result.IsVoid ? null : ToSlot(method.Result));
+            foreach (var type in module.Enums)
+            {
+                DefineEnum(type.Name, enumTypes[type], MetadataTokens.MethodDefinitionHandle(firstInterfaceMethod),
+                    MetadataTokens.FieldDefinitionHandle(firstField), type.Members, type.Namespace);
+                firstField += 1 + type.Members.Count;
+            }
+        }
+
+        var interfaceMethodRow = firstInterfaceMethod;
+        foreach (var module in modules)
+        {
+            foreach (var contract in module.Interfaces)
+            {
+                DefineInterface(contract.Name, MetadataTokens.MethodDefinitionHandle(interfaceMethodRow),
+                    MetadataTokens.FieldDefinitionHandle(firstField), contract.Namespace);
+                interfaceMethodRow += contract.Methods.Count;
+            }
+        }
+
+        foreach (var module in modules)
+        {
+            foreach (var type in module.Aggregates)
+            {
+                var impls = new List<EntityHandle>(type.Interfaces.Count + type.ClrInterfaces.Count);
+                foreach (var contract in type.Interfaces)
+                    impls.Add(interfaceTypes[contract]);
+                foreach (var clrContract in type.ClrInterfaces)
+                    impls.Add(ReferenceType(clrContract));
+
+                foreach (var handle in impls.OrderBy(CodedIndex.TypeDefOrRefOrSpec))
+                    ImplementInterface(types[type], handle);
+            }
+        }
+
+        foreach (var module in modules)
+        {
+            foreach (var function in module.Functions)
+                EmitRoutine(function);
+        }
+
+        foreach (var module in modules)
+        {
+            foreach (var type in module.Aggregates)
+            {
+                EmitRoutine(type.Constructor);
+                foreach (var method in type.Methods)
+                    EmitRoutine(method);
+            }
+        }
+
+        foreach (var module in modules)
+        {
+            foreach (var contract in module.Interfaces)
+            {
+                foreach (var method in contract.Methods.Values)
+                {
+                    var (_, retParam, paramHandles) = DefineInterfaceMethod(method.Name, GetParameters(method),
+                        method.Result.IsVoid ? null : ToSlot(method.Result));
+                    EmitRoutineNullableMetadata(method, retParam, paramHandles);
+                }
+            }
         }
 
         return BuildAssembly(program.EntryPoint is { } entryPoint ? methods[entryPoint] : default);
+    }
+
+    private void EmitNullableMetadata(EntityHandle target, KernType type)
+    {
+        if (type.IsVoid || (type.IsValueType && type.ArrayDepth == 0))
+            return;
+
+        if (type.ArrayDepth == 0)
+        {
+            RecordNullableAttribute(target, [type.IsNullable ? (byte)2 : (byte)1]);
+            return;
+        }
+
+        var flags = new byte[type.ArrayDepth + 1];
+        flags[0] = type.IsNullable ? (byte)2 : (byte)1;
+        for (var i = 1; i < type.ArrayDepth; i++)
+            flags[i] = 1;
+        var leaf = type.LeafType;
+        flags[type.ArrayDepth] = leaf.IsValueType ? (byte)0 : (leaf.IsNullable ? (byte)2 : (byte)1);
+        RecordNullableAttribute(target, flags);
+    }
+
+    private void EmitRoutineNullableMetadata(BoundRoutine routine, ParameterHandle retParam, ParameterHandle[] paramHandles)
+    {
+        if (!routine.Result.IsVoid)
+            EmitNullableMetadata(retParam, routine.Result);
+        for (var i = 0; i < routine.Parameters.Count; i++)
+            EmitNullableMetadata(paramHandles[i], routine.Parameters[i].Type);
     }
 
     private void EmitRoutine(BoundRoutine routine)
@@ -130,7 +238,10 @@ public sealed class KernIlEmitter : IlEmitter
             {
                 maxStack = EmitArguments(il, routine.BaseArguments, locals, 1);
                 var parent = routine.Owner!.BaseClass;
-                CallBaseConstructor(il, parent is null ? default : methods[parent.Constructor]);
+                EntityHandle baseCtor = parent is not null
+                    ? methods[parent.Constructor]
+                    : routine.BaseClrConstructor is { } clrCtor ? ReferenceConstructor(clrCtor) : default;
+                CallBaseConstructor(il, baseCtor);
             }
         }
 
@@ -163,11 +274,13 @@ public sealed class KernIlEmitter : IlEmitter
             MethodDispatch.Virtual => MethodAttributes.Virtual | MethodAttributes.NewSlot,
             MethodDispatch.Override => MethodAttributes.Virtual,
             // An implicit interface implementation needs a CLR slot without becoming overridable in Kern.
-            _ when routine.ImplementsInterfaceMethod => MethodAttributes.Virtual | MethodAttributes.NewSlot | MethodAttributes.Final,
+            _ when routine.ImplementsInterfaceMethod || routine.ImplementsClrInterfaceMethod
+                => MethodAttributes.Virtual | MethodAttributes.NewSlot | MethodAttributes.Final,
             _ => 0,
         };
 
-        DefineMethod(routine.Name, il, maxStack, locals, attributes, parameters, result);
+        var (_, retParam, paramHandles) = DefineMethod(routine.Name, il, maxStack, locals, attributes, parameters, result);
+        EmitRoutineNullableMetadata(routine, retParam, paramHandles);
     }
 
     private ParameterSlot[] GetParameters(BoundRoutine routine)
@@ -251,13 +364,28 @@ public sealed class KernIlEmitter : IlEmitter
                 il.StoreLocal(variable.Variable.Ordinal);
                 return valueStack;
             case BoundAssignment { Target: BoundFieldPlace field } assignment:
-                var receiverStack = field.Receiver.Type.Aggregate is { IsStruct: true }
+                var receiverStack = IsValueTypeReceiver(field.Receiver.Type)
                     ? EmitStructReceiver(il, field.Receiver, locals)
                     : EmitExpression(il, field.Receiver, locals);
                 var fieldStack = EmitExpression(il, assignment.Value, locals);
                 il.OpCode(ILOpCode.Stfld);
                 il.Token(fields[field.Field]);
                 return Math.Max(receiverStack, 1 + fieldStack);
+            case BoundAssignment { Target: BoundClrFieldPlace clrField } assignment:
+                if (clrField.Receiver is null)
+                {
+                    var staticValStack = EmitExpression(il, assignment.Value, locals);
+                    il.OpCode(ILOpCode.Stsfld);
+                    il.Token(ReferenceField(clrField.Field));
+                    return staticValStack;
+                }
+                var clrReceiverStack = IsValueTypeReceiver(clrField.Receiver.Type)
+                    ? EmitStructReceiver(il, clrField.Receiver, locals)
+                    : EmitExpression(il, clrField.Receiver, locals);
+                var clrFieldStack = EmitExpression(il, assignment.Value, locals);
+                il.OpCode(ILOpCode.Stfld);
+                il.Token(ReferenceField(clrField.Field));
+                return Math.Max(clrReceiverStack, 1 + clrFieldStack);
             case BoundAssignment { Target: BoundIndex element } assignment:
                 var indexStack = EmitIndexInputs(il, element, locals);
                 var elementStack = EmitExpression(il, assignment.Value, locals);
@@ -349,6 +477,8 @@ public sealed class KernIlEmitter : IlEmitter
                 return 1;
             case BoundFieldPlace field:
                 return EmitField(il, field, locals);
+            case BoundClrFieldPlace clrField:
+                return EmitClrField(il, clrField, locals);
             case BoundNewArray array:
                 var lengthStack = EmitArrayInteger(il, array.Length, locals);
                 il.OpCode(ILOpCode.Newarr);
@@ -369,22 +499,40 @@ public sealed class KernIlEmitter : IlEmitter
                     il.Token(types[valueType]);
                 }
                 return 1;
+            case BoundNull nullExpr:
+                if (nullExpr.Type.IsNullableValueType)
+                {
+                    var slot = locals.Count;
+                    locals.Add(ToSlot(nullExpr.Type));
+                    il.LoadLocalAddress(slot);
+                    il.OpCode(ILOpCode.Initobj);
+                    il.Token(GetTypeToken(nullExpr.Type));
+                    il.LoadLocal(slot);
+                }
+                else
+                {
+                    il.OpCode(ILOpCode.Ldnull);
+                }
+                return 1;
             case BoundInteger integer:
                 if (integer.Type.Primitive == PrimitiveTypeCode.Int64)
                     il.LoadConstantI8(integer.Value);
+                else if (integer.Type.Primitive == PrimitiveTypeCode.UInt64)
+                    il.LoadConstantI8(integer.Value);
                 else
-                    il.LoadConstantI4((int)integer.Value);
+                    il.LoadConstantI4(unchecked((int)integer.Value));
                 return 1;
             case BoundReal real:
-                il.LoadConstantR8(real.Value);
+                if (real.Type.Primitive == PrimitiveTypeCode.Single)
+                    il.LoadConstantR4((float)real.Value);
+                else
+                    il.LoadConstantR8(real.Value);
                 return 1;
             case BoundString text:
                 LoadString(il, text.Value);
                 return 1;
             case BoundNegation negation:
-                var operandStack = EmitExpression(il, negation.Operand, locals);
-                il.OpCode(ILOpCode.Neg);
-                return operandStack;
+                return EmitNegation(il, negation, locals);
             case BoundLogicalNot logicalNot:
                 var booleanStack = EmitExpression(il, logicalNot.Operand, locals);
                 EmitLogicalNot(il);
@@ -396,6 +544,21 @@ public sealed class KernIlEmitter : IlEmitter
                 il.OpCode(ILOpCode.Newobj);
                 il.Token(methods[creation.Aggregate.Constructor]);
                 return Math.Max(1, creationStack);
+            case BoundNewClr clrCreation:
+                if (clrCreation.Constructor is null)
+                {
+                    var slot = locals.Count;
+                    locals.Add(ToSlot(clrCreation.Type));
+                    il.LoadLocalAddress(slot);
+                    il.OpCode(ILOpCode.Initobj);
+                    il.Token(ReferenceType(clrCreation.TargetType));
+                    il.LoadLocal(slot);
+                    return 1;
+                }
+                var clrCreationStack = EmitArguments(il, clrCreation.Arguments, locals, 0);
+                il.OpCode(ILOpCode.Newobj);
+                il.Token(ReferenceConstructor(clrCreation.Constructor));
+                return Math.Max(1, clrCreationStack);
             case BoundCall call:
                 var structCall = call.Method.Owner is { IsStruct: true };
                 var callStack = call.Receiver is { } receiver && structCall
@@ -411,6 +574,8 @@ public sealed class KernIlEmitter : IlEmitter
                 il.OpCode(ILOpCode.Box);
                 il.Token(GetTypeToken(boxed.Value.Type));
                 return boxStack;
+            case BoundConversion conversion:
+                return EmitConversion(il, conversion, locals);
             case BoundClrCall clrCall:
                 return EmitClrCall(il, clrCall, locals);
             default:
@@ -418,10 +583,205 @@ public sealed class KernIlEmitter : IlEmitter
         }
     }
 
+    private int EmitNegation(InstructionEncoder il, BoundNegation negation, List<SlotType> locals)
+    {
+        var primitive = negation.Operand.Type.Primitive;
+        if (primitive is PrimitiveTypeCode.Single or PrimitiveTypeCode.Double)
+        {
+            var floatStack = EmitExpression(il, negation.Operand, locals);
+            il.OpCode(ILOpCode.Neg);
+            if (primitive == PrimitiveTypeCode.Single)
+                il.OpCode(ILOpCode.Conv_r4);
+            return floatStack;
+        }
+
+        // Checked integer negation: 0 - operand throws OverflowException on MinValue.
+        var slot = locals.Count;
+        locals.Add(ToSlot(negation.Operand.Type));
+        var stack = EmitExpression(il, negation.Operand, locals);
+        il.StoreLocal(slot);
+        if (primitive == PrimitiveTypeCode.Int64)
+            il.LoadConstantI8(0);
+        else
+            il.LoadConstantI4(0);
+        il.LoadLocal(slot);
+        il.OpCode(ILOpCode.Sub_ovf);
+        EmitSubWordCheck(il, primitive);
+        return Math.Max(stack, 2);
+    }
+
+    private int EmitConversion(InstructionEncoder il, BoundConversion conversion, List<SlotType> locals)
+    {
+        var source = conversion.Operand.Type;
+        var target = conversion.TargetType;
+        switch (conversion.Kind)
+        {
+            case ConversionKind.Identity:
+                return EmitExpression(il, conversion.Operand, locals);
+            case ConversionKind.Box:
+                var boxStack = EmitExpression(il, conversion.Operand, locals);
+                il.OpCode(ILOpCode.Box);
+                il.Token(GetTypeToken(source));
+                return boxStack;
+            case ConversionKind.Unbox:
+                var unboxStack = EmitExpression(il, conversion.Operand, locals);
+                il.OpCode(ILOpCode.Unbox_any);
+                il.Token(GetTypeToken(target));
+                return unboxStack;
+            case ConversionKind.ReferenceCast:
+                var castStack = EmitExpression(il, conversion.Operand, locals);
+                il.OpCode(ILOpCode.Castclass);
+                il.Token(GetTypeToken(target));
+                return castStack;
+            case ConversionKind.NullCheck:
+                var checkStack = EmitExpression(il, conversion.Operand, locals);
+                EmitNullCheck(il);
+                return Math.Max(checkStack, 2);
+            case ConversionKind.NullCheckAndCast:
+                var ccStack = EmitExpression(il, conversion.Operand, locals);
+                EmitNullCheck(il);
+                if (target.IsValueType)
+                {
+                    il.OpCode(ILOpCode.Unbox_any);
+                    il.Token(GetTypeToken(target));
+                }
+                else
+                {
+                    il.OpCode(ILOpCode.Castclass);
+                    il.Token(GetTypeToken(target));
+                }
+                return Math.Max(ccStack, 2);
+            case ConversionKind.NullableWrap:
+                var wrapStack = EmitExpression(il, conversion.Operand, locals);
+                il.OpCode(ILOpCode.Newobj);
+                il.Token(ReferenceNullableConstructor(ToSlot(conversion.Operand.Type)));
+                return Math.Max(1, wrapStack);
+            case ConversionKind.NullableUnwrap:
+                var unwrapStack = EmitStructReceiver(il, conversion.Operand, locals);
+                il.Call(ReferenceNullableValue(ToSlot(target)));
+                return Math.Max(1, unwrapStack);
+            case ConversionKind.NumericChecked:
+            case ConversionKind.EnumToInt:
+            case ConversionKind.IntToEnum:
+            {
+                var stack = EmitExpression(il, conversion.Operand, locals);
+                var srcPrim = GetIntegralOrFloatPrimitive(source);
+                var dstPrim = GetIntegralOrFloatPrimitive(target);
+                EmitNumericConversion(il, srcPrim, dstPrim);
+                return stack;
+            }
+            case ConversionKind.NumericToFloat:
+            {
+                var stack = EmitExpression(il, conversion.Operand, locals);
+                var srcUnsigned = source.IsUnsignedInteger || IsUnsignedClrEnum(source);
+                if (srcUnsigned)
+                    il.OpCode(ILOpCode.Conv_r_un);
+                il.OpCode(target.Primitive == PrimitiveTypeCode.Single ? ILOpCode.Conv_r4 : ILOpCode.Conv_r8);
+                return stack;
+            }
+            case ConversionKind.FloatToFloat:
+            {
+                var stack = EmitExpression(il, conversion.Operand, locals);
+                il.OpCode(target.Primitive == PrimitiveTypeCode.Single ? ILOpCode.Conv_r4 : ILOpCode.Conv_r8);
+                return stack;
+            }
+            default:
+                throw new InvalidOperationException($"Unsupported conversion kind '{conversion.Kind}'.");
+        }
+    }
+
+    private void EmitNullCheck(InstructionEncoder il)
+    {
+        var ok = il.DefineLabel();
+        il.OpCode(ILOpCode.Dup);
+        il.Branch(ILOpCode.Brtrue, ok);
+        il.OpCode(ILOpCode.Pop);
+        var nreCtor = typeof(NullReferenceException).GetConstructor(Type.EmptyTypes)!;
+        il.OpCode(ILOpCode.Newobj);
+        il.Token(ReferenceConstructor(nreCtor));
+        il.OpCode(ILOpCode.Throw);
+        il.MarkLabel(ok);
+    }
+
+    private static PrimitiveTypeCode GetIntegralOrFloatPrimitive(KernType type)
+    {
+        if (type.Primitive != default)
+            return type.Primitive;
+        if (type.Enum is not null)
+            return PrimitiveTypeCode.Int32;
+        if (type.ClrType is { IsEnum: true } enumType)
+            return enumType.GetEnumUnderlyingType().FullName switch
+            {
+                "System.SByte" => PrimitiveTypeCode.SByte,
+                "System.Byte" => PrimitiveTypeCode.Byte,
+                "System.Int16" => PrimitiveTypeCode.Int16,
+                "System.UInt16" => PrimitiveTypeCode.UInt16,
+                "System.Int32" => PrimitiveTypeCode.Int32,
+                "System.UInt32" => PrimitiveTypeCode.UInt32,
+                "System.Int64" => PrimitiveTypeCode.Int64,
+                "System.UInt64" => PrimitiveTypeCode.UInt64,
+                _ => PrimitiveTypeCode.Int32,
+            };
+        return PrimitiveTypeCode.Int32;
+    }
+
+    private static bool IsUnsignedClrEnum(KernType type) =>
+        type.ClrType is { IsEnum: true } enumType &&
+        enumType.GetEnumUnderlyingType().FullName is "System.Byte" or "System.UInt16" or "System.UInt32" or "System.UInt64";
+
+    private static void EmitNumericConversion(InstructionEncoder il, PrimitiveTypeCode source, PrimitiveTypeCode target)
+    {
+        var srcUnsigned = source is PrimitiveTypeCode.Byte or PrimitiveTypeCode.UInt16 or PrimitiveTypeCode.UInt32 or PrimitiveTypeCode.UInt64;
+        if (source == target)
+            return;
+        il.OpCode((target, srcUnsigned) switch
+        {
+            (PrimitiveTypeCode.SByte, true) => ILOpCode.Conv_ovf_i1_un,
+            (PrimitiveTypeCode.SByte, false) => ILOpCode.Conv_ovf_i1,
+            (PrimitiveTypeCode.Byte, true) => ILOpCode.Conv_ovf_u1_un,
+            (PrimitiveTypeCode.Byte, false) => ILOpCode.Conv_ovf_u1,
+            (PrimitiveTypeCode.Int16, true) => ILOpCode.Conv_ovf_i2_un,
+            (PrimitiveTypeCode.Int16, false) => ILOpCode.Conv_ovf_i2,
+            (PrimitiveTypeCode.UInt16, true) => ILOpCode.Conv_ovf_u2_un,
+            (PrimitiveTypeCode.UInt16, false) => ILOpCode.Conv_ovf_u2,
+            (PrimitiveTypeCode.Int32, true) => ILOpCode.Conv_ovf_i4_un,
+            (PrimitiveTypeCode.Int32, false) => ILOpCode.Conv_ovf_i4,
+            (PrimitiveTypeCode.UInt32, true) => ILOpCode.Conv_ovf_u4_un,
+            (PrimitiveTypeCode.UInt32, false) => ILOpCode.Conv_ovf_u4,
+            (PrimitiveTypeCode.Int64, true) => ILOpCode.Conv_ovf_i8_un,
+            (PrimitiveTypeCode.Int64, false) => ILOpCode.Conv_ovf_i8,
+            (PrimitiveTypeCode.UInt64, true) => ILOpCode.Conv_ovf_u8_un,
+            (PrimitiveTypeCode.UInt64, false) => ILOpCode.Conv_ovf_u8,
+            _ => throw new InvalidOperationException($"Unsupported numeric conversion {source} -> {target}."),
+        });
+    }
+
+    private static void EmitSubWordCheck(InstructionEncoder il, PrimitiveTypeCode primitive)
+    {
+        switch (primitive)
+        {
+            case PrimitiveTypeCode.SByte: il.OpCode(ILOpCode.Conv_ovf_i1); break;
+            case PrimitiveTypeCode.Byte: il.OpCode(ILOpCode.Conv_ovf_u1_un); break;
+            case PrimitiveTypeCode.Int16: il.OpCode(ILOpCode.Conv_ovf_i2); break;
+            case PrimitiveTypeCode.UInt16: il.OpCode(ILOpCode.Conv_ovf_u2_un); break;
+            case PrimitiveTypeCode.Single: il.OpCode(ILOpCode.Conv_r4); break;
+        }
+    }
+
     private int EmitBinary(InstructionEncoder il, BoundBinary binary, List<SlotType> locals)
     {
-        var leftStack = EmitExpression(il, binary.Left, locals);
         var op = binary.Operator;
+        if (op is BoundBinaryOperator.Equal or BoundBinaryOperator.NotEqual)
+        {
+            if (binary.Left.Type.IsNullableValueType && binary.Right is BoundNull)
+                return EmitNullableNullCheck(il, binary.Left, op == BoundBinaryOperator.Equal, locals);
+            if (binary.Right.Type.IsNullableValueType && binary.Left is BoundNull)
+                return EmitNullableNullCheck(il, binary.Right, op == BoundBinaryOperator.Equal, locals);
+            if (binary.Left.Type.IsNullableValueType && binary.Right.Type.IsNullableValueType)
+                return EmitNullableEquality(il, binary.Left, binary.Right, op == BoundBinaryOperator.Equal, locals);
+        }
+
+        var leftStack = EmitExpression(il, binary.Left, locals);
         if (op is BoundBinaryOperator.LogicalAnd or BoundBinaryOperator.LogicalOr)
         {
             var end = il.DefineLabel();
@@ -434,25 +794,88 @@ public sealed class KernIlEmitter : IlEmitter
         }
 
         var rightStack = EmitExpression(il, binary.Right, locals);
-        var floating = binary.Left.Type.Primitive == PrimitiveTypeCode.Double;
-        il.OpCode(op switch
+        var operandType = binary.Left.Type;
+        var floating = operandType.IsFloatingPoint;
+        var unsigned = operandType.IsUnsignedInteger || IsUnsignedClrEnum(operandType);
+
+        var opcode = op switch
         {
-            BoundBinaryOperator.Add => ILOpCode.Add,
-            BoundBinaryOperator.Subtract => ILOpCode.Sub,
-            BoundBinaryOperator.Multiply => ILOpCode.Mul,
-            BoundBinaryOperator.Divide => ILOpCode.Div,
-            BoundBinaryOperator.Remainder => ILOpCode.Rem,
+            BoundBinaryOperator.Add => floating ? ILOpCode.Add : unsigned ? ILOpCode.Add_ovf_un : ILOpCode.Add_ovf,
+            BoundBinaryOperator.Subtract => floating ? ILOpCode.Sub : unsigned ? ILOpCode.Sub_ovf_un : ILOpCode.Sub_ovf,
+            BoundBinaryOperator.Multiply => floating ? ILOpCode.Mul : unsigned ? ILOpCode.Mul_ovf_un : ILOpCode.Mul_ovf,
+            BoundBinaryOperator.Divide => unsigned ? ILOpCode.Div_un : ILOpCode.Div,
+            BoundBinaryOperator.Remainder => unsigned ? ILOpCode.Rem_un : ILOpCode.Rem,
             BoundBinaryOperator.Equal or BoundBinaryOperator.NotEqual => ILOpCode.Ceq,
-            BoundBinaryOperator.Less => ILOpCode.Clt,
-            BoundBinaryOperator.Greater => ILOpCode.Cgt,
-            // Inverted floating-point comparisons must also reject unordered operands.
-            BoundBinaryOperator.LessOrEqual => floating ? ILOpCode.Cgt_un : ILOpCode.Cgt,
-            BoundBinaryOperator.GreaterOrEqual => floating ? ILOpCode.Clt_un : ILOpCode.Clt,
+            BoundBinaryOperator.Less => unsigned ? ILOpCode.Clt_un : ILOpCode.Clt,
+            BoundBinaryOperator.Greater => unsigned ? ILOpCode.Cgt_un : ILOpCode.Cgt,
+            // Inverted floating-point comparisons must also reject unordered operands; unsigned uses *_un.
+            BoundBinaryOperator.LessOrEqual => floating || unsigned ? ILOpCode.Cgt_un : ILOpCode.Cgt,
+            BoundBinaryOperator.GreaterOrEqual => floating || unsigned ? ILOpCode.Clt_un : ILOpCode.Clt,
             _ => throw new InvalidOperationException("Unknown bound binary operator."),
-        });
+        };
+        il.OpCode(opcode);
+
+        if (op is BoundBinaryOperator.Add or BoundBinaryOperator.Subtract or BoundBinaryOperator.Multiply or BoundBinaryOperator.Divide)
+            EmitSubWordCheck(il, operandType.Primitive);
         if (op is BoundBinaryOperator.NotEqual or BoundBinaryOperator.LessOrEqual or BoundBinaryOperator.GreaterOrEqual)
             EmitLogicalNot(il);
         return Math.Max(leftStack, 1 + rightStack);
+    }
+
+    private int EmitNullableNullCheck(InstructionEncoder il, BoundExpression value, bool isEqualNull, List<SlotType> locals)
+    {
+        var stack = EmitStructReceiver(il, value, locals);
+        il.Call(ReferenceNullableHasValue(ToSlot(value.Type.NonNullable)));
+        if (isEqualNull)
+            EmitLogicalNot(il);
+        return Math.Max(stack, 2);
+    }
+
+    private int EmitNullableEquality(InstructionEncoder il, BoundExpression left, BoundExpression right, bool isEqual, List<SlotType> locals)
+    {
+        var inner = ToSlot(left.Type.NonNullable);
+        var nullableSlot = ToSlot(left.Type);
+        var leftSlot = locals.Count;
+        locals.Add(nullableSlot);
+        var rightSlot = locals.Count;
+        locals.Add(nullableSlot);
+        var stack = EmitExpression(il, left, locals);
+        il.StoreLocal(leftSlot);
+        stack = Math.Max(stack, EmitExpression(il, right, locals));
+        il.StoreLocal(rightSlot);
+
+        var returnFalse = il.DefineLabel();
+        var returnTrue = il.DefineLabel();
+        var end = il.DefineLabel();
+
+        il.LoadLocalAddress(leftSlot);
+        il.Call(ReferenceNullableHasValue(inner));
+        il.LoadLocalAddress(rightSlot);
+        il.Call(ReferenceNullableHasValue(inner));
+        il.Branch(ILOpCode.Bne_un, returnFalse);
+
+        il.LoadLocalAddress(leftSlot);
+        il.Call(ReferenceNullableHasValue(inner));
+        il.Branch(ILOpCode.Brfalse, returnTrue);
+
+        il.LoadLocalAddress(leftSlot);
+        il.Call(ReferenceNullableGetValueOrDefault(inner, withDefault: false));
+        il.LoadLocalAddress(rightSlot);
+        il.Call(ReferenceNullableGetValueOrDefault(inner, withDefault: false));
+        il.OpCode(ILOpCode.Ceq);
+        if (!isEqual)
+            EmitLogicalNot(il);
+        il.Branch(ILOpCode.Br, end);
+
+        il.MarkLabel(returnFalse);
+        il.LoadConstantI4(isEqual ? 0 : 1);
+        il.Branch(ILOpCode.Br, end);
+
+        il.MarkLabel(returnTrue);
+        il.LoadConstantI4(isEqual ? 1 : 0);
+
+        il.MarkLabel(end);
+        return Math.Max(stack, 2);
     }
 
     private static void EmitLogicalNot(InstructionEncoder il)
@@ -466,6 +889,10 @@ public sealed class KernIlEmitter : IlEmitter
         var stack = EmitExpression(il, expression, locals);
         if (expression.Type.Primitive == PrimitiveTypeCode.Int64)
             il.OpCode(ILOpCode.Conv_ovf_i4);
+        else if (expression.Type.Primitive == PrimitiveTypeCode.UInt32)
+            il.OpCode(ILOpCode.Conv_ovf_i4_un);
+        else if (expression.Type.Primitive == PrimitiveTypeCode.UInt64)
+            il.OpCode(ILOpCode.Conv_ovf_i4_un);
         return stack;
     }
 
@@ -479,6 +906,8 @@ public sealed class KernIlEmitter : IlEmitter
         il.Token(GetTypeToken(element.Type));
         return stack;
     }
+
+    private static bool IsValueTypeReceiver(KernType type) => type.IsValueType;
 
     private int EmitStructReceiver(InstructionEncoder il, BoundExpression receiver, List<SlotType> locals)
     {
@@ -494,6 +923,8 @@ public sealed class KernIlEmitter : IlEmitter
                     return 1;
                 case BoundFieldPlace field:
                     return EmitField(il, field, locals, address: true);
+                case BoundClrFieldPlace clrField:
+                    return EmitClrField(il, clrField, locals, address: true);
                 case BoundIndex element:
                     return EmitIndex(il, element, locals, ILOpCode.Ldelema);
             }
@@ -508,13 +939,13 @@ public sealed class KernIlEmitter : IlEmitter
     {
         // Dotted field paths were bound iteratively and may be deeper than the expression nesting limit.
         List<BoundField>? suffix = null;
-        while (field.Receiver is BoundFieldPlace parent && (!address || parent.Type.Aggregate is { IsStruct: true }))
+        while (field.Receiver is BoundFieldPlace parent && (!address || parent.Type.IsValueType))
         {
             (suffix ??= []).Add(field.Field);
             field = parent;
         }
 
-        var stack = address && field.Receiver.Type.Aggregate is { IsStruct: true }
+        var stack = address && field.Receiver.Type.IsValueType
             ? EmitStructReceiver(il, field.Receiver, locals)
             : EmitExpression(il, field.Receiver, locals);
         var opcode = address ? ILOpCode.Ldflda : ILOpCode.Ldfld;
@@ -531,22 +962,69 @@ public sealed class KernIlEmitter : IlEmitter
         return stack;
     }
 
-    private int EmitClrCall(InstructionEncoder il, BoundClrCall call, List<SlotType> locals)
+    private int EmitClrField(InstructionEncoder il, BoundClrFieldPlace field, List<SlotType> locals, bool address = false)
     {
-        var byAddress = call.Receiver is not null && call.ReceiverType.IsValueType;
-        var stack = EmitCallInputs(il, call.Receiver, call.Arguments, locals, byAddress);
-        if (!methodReferences.TryGetValue(call.Method, out var reference))
+        if (field.Field.IsLiteral && !address)
         {
-            var count = call.Arguments.Count;
-            Span<PrimitiveTypeCode> signature = count <= 16 ? stackalloc PrimitiveTypeCode[count] : new PrimitiveTypeCode[count];
-            for (var i = 0; i < count; i++)
-                signature[i] = call.Arguments[i].Type.Primitive;
-            reference = ReferenceMethod(call.Method, call.Type.IsVoid ? null : call.Type.Primitive, signature);
-            methodReferences.Add(call.Method, reference);
+            var raw = field.Field.GetRawConstantValue();
+            switch (raw)
+            {
+                case null: il.OpCode(ILOpCode.Ldnull); return 1;
+                case string s: LoadString(il, s); return 1;
+                case bool b: il.LoadConstantI4(b ? 1 : 0); return 1;
+                case char c: il.LoadConstantI4(c); return 1;
+                case sbyte v: il.LoadConstantI4(v); return 1;
+                case byte v: il.LoadConstantI4(v); return 1;
+                case short v: il.LoadConstantI4(v); return 1;
+                case ushort v: il.LoadConstantI4(v); return 1;
+                case int v: il.LoadConstantI4(v); return 1;
+                case uint v: il.LoadConstantI4(unchecked((int)v)); return 1;
+                case long v: il.LoadConstantI8(v); return 1;
+                case ulong v: il.LoadConstantI8(unchecked((long)v)); return 1;
+                case float v: il.LoadConstantR4(v); return 1;
+                case double v: il.LoadConstantR8(v); return 1;
+            }
         }
 
-        if (call.Receiver is not null && (!byAddress || call.Method.IsVirtual))
-            CallVirtual(il, reference, byAddress ? call.ReceiverType : null);
+        var token = ReferenceField(field.Field);
+        if (field.Receiver is null)
+        {
+            il.OpCode(address ? ILOpCode.Ldsflda : ILOpCode.Ldsfld);
+            il.Token(token);
+            return 1;
+        }
+
+        var stack = field.Receiver.Type.IsValueType
+            ? EmitStructReceiver(il, field.Receiver, locals)
+            : EmitExpression(il, field.Receiver, locals);
+        il.OpCode(address ? ILOpCode.Ldflda : ILOpCode.Ldfld);
+        il.Token(token);
+        return stack;
+    }
+
+    private int EmitClrCall(InstructionEncoder il, BoundClrCall call, List<SlotType> locals)
+    {
+        var isNullableReceiver = call.Receiver is not null && call.Receiver.Type.IsNullableValueType;
+        var byAddress = call.Receiver is not null && (call.ReceiverType.IsValueType || isNullableReceiver);
+        var stack = EmitCallInputs(il, call.Receiver, call.Arguments, locals, byAddress);
+
+        if (isNullableReceiver)
+        {
+            var inner = ToSlot(call.Receiver!.Type.NonNullable);
+            var memberRef = call.Method.Name switch
+            {
+                "get_HasValue" => ReferenceNullableHasValue(inner),
+                "get_Value" => ReferenceNullableValue(inner),
+                "GetValueOrDefault" => ReferenceNullableGetValueOrDefault(inner, call.Arguments.Count == 1),
+                _ => throw new InvalidOperationException($"Unsupported Nullable<T> member '{call.Method.Name}'."),
+            };
+            il.Call(memberRef);
+            return Math.Max(stack, call.Type.IsVoid ? 0 : 1);
+        }
+
+        var reference = ReferenceMethod(call.Method);
+        if (!call.IsNonVirtual && call.Receiver is not null && (!byAddress || call.Method.IsVirtual))
+            CallVirtual(il, reference, byAddress ? ReferenceType(call.ReceiverType) : default);
         else
             il.Call(reference);
         return Math.Max(stack, call.Type.IsVoid ? 0 : 1);
@@ -559,16 +1037,13 @@ public sealed class KernIlEmitter : IlEmitter
             return EmitArguments(il, arguments, locals, 0);
 
         int stack;
-        if (byAddress && receiver is BoundVariablePlace variable)
+        if (byAddress)
         {
-            LoadVariable(il, variable.Variable, address: true);
-            stack = 1;
+            stack = EmitStructReceiver(il, receiver, locals);
         }
         else
         {
             stack = EmitExpression(il, receiver, locals);
-            if (byAddress)
-                SpillAddress(il, receiver.Type, locals);
         }
         return Math.Max(stack, EmitArguments(il, arguments, locals, 1));
     }
@@ -604,24 +1079,20 @@ public sealed class KernIlEmitter : IlEmitter
             il.LoadLocal(variable.Ordinal);
     }
 
-    private EntityHandle GetTypeToken(KernType type)
-    {
-        var slot = ToSlot(type);
-        if (slot.ArrayDepth > 0)
-            return ReferenceArrayType(slot);
-        if (!slot.Definition.IsNil)
-            return slot.Definition;
-        return ReferenceType(type.ClrPrimitive);
-    }
+    private EntityHandle GetTypeToken(KernType type) => GetSlotToken(ToSlot(type));
 
     private SlotType ToSlot(KernType type)
     {
         var leaf = type.LeafType;
-        return leaf.Aggregate is { } aggregate
-            ? new SlotType(default, types[aggregate], aggregate.IsStruct, type.ArrayDepth)
-            : leaf.Enum is { } enumType
-                ? new SlotType(default, enumTypes[enumType], IsValueType: true, ArrayDepth: type.ArrayDepth)
-                : leaf.Interface is { } contract ? new SlotType(default, interfaceTypes[contract], ArrayDepth: type.ArrayDepth)
-                : new SlotType(leaf.Primitive, default, ArrayDepth: type.ArrayDepth);
+        var isNullableValue = type.ArrayDepth == 0 ? type.IsNullableValueType : leaf.IsNullableValueType;
+        if (leaf.Aggregate is { } aggregate)
+            return new SlotType(default, types[aggregate], aggregate.IsStruct, type.ArrayDepth, isNullableValue);
+        if (leaf.Enum is { } enumType)
+            return new SlotType(default, enumTypes[enumType], IsValueType: true, type.ArrayDepth, isNullableValue);
+        if (leaf.Interface is { } contract)
+            return new SlotType(default, interfaceTypes[contract], IsValueType: false, type.ArrayDepth, IsNullableValueType: false);
+        if (leaf.ClrType is { } clrType)
+            return new SlotType(default, ReferenceType(clrType), clrType.IsValueType, type.ArrayDepth, isNullableValue);
+        return new SlotType(leaf.Primitive, default, IsValueType: leaf.IsValueType, type.ArrayDepth, isNullableValue);
     }
 }
