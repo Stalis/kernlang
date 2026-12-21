@@ -28,7 +28,7 @@ kern --version
 Проект `.kernproj` собирает все файлы `.kern` в одном каталоге и его подкаталогах (кроме `bin` и `obj`) в одну сборку. Например, `App.kernproj`:
 
 ```xml
-<Project Sdk="Kern.Sdk/0.1.1">
+<Project Sdk="Kern.Sdk/0.1.5">
   <PropertyGroup>
     <OutputType>Exe</OutputType>
     <TargetFramework>net8.0</TargetFramework>
