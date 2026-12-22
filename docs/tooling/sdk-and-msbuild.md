@@ -1,6 +1,6 @@
 # `Kern.Sdk` and MSBuild Integration
 
-[`Kern.Sdk`](../../src/Kern.Sdk/Kern.Sdk.csproj) is an MSBuild project SDK (`PackageId`: `Kern.Sdk`, `Version`: `0.2.0`) that integrates Kern compilation into the standard `Microsoft.NET.Sdk` build, run, clean, `ProjectReference`, and `PackageReference` lifecycle.
+[`Kern.Sdk`](../../src/Kern.Sdk/Kern.Sdk.csproj) is an MSBuild project SDK (`PackageId`: `Kern.Sdk`, `Version`: `0.1.7`) that integrates Kern compilation into the standard `Microsoft.NET.Sdk` build, run, clean, `ProjectReference`, and `PackageReference` lifecycle.
 
 ## Package Layout
 
@@ -12,7 +12,7 @@ In [`src/Kern.Sdk/Kern.Sdk.csproj`](../../src/Kern.Sdk/Kern.Sdk.csproj):
 | --- | --- |
 | `TargetFramework` | `net8.0` |
 | `PackageId` | `Kern.Sdk` |
-| `Version` | `0.2.0` |
+| `Version` | `0.1.7` |
 | `IncludeBuildOutput` | `false` — no `lib/` assembly is packed for `Kern.Sdk` itself. |
 | `SuppressDependenciesWhenPacking` | `true` — prevents emitting package dependencies in the `.nuspec`. |
 | `NoWarn` | `$(NoWarn);NU5128` — suppresses the missing `lib/`/`ref/` asset warning for tools/SDK packages. |
@@ -23,7 +23,7 @@ In [`src/Kern.Sdk/Kern.Sdk.csproj`](../../src/Kern.Sdk/Kern.Sdk.csproj):
 Resulting `.nupkg` layout:
 
 ```text
-Kern.Sdk.0.2.0.nupkg
+Kern.Sdk.0.1.7.nupkg
 ├── Sdk/
 │   ├── Sdk.props
 │   └── Sdk.targets
@@ -36,7 +36,7 @@ Kern.Sdk.0.2.0.nupkg
 ## Minimal Project File
 
 ```xml
-<Project Sdk="Kern.Sdk/0.2.0">
+<Project Sdk="Kern.Sdk/0.1.7">
   <PropertyGroup>
     <OutputType>Exe</OutputType>
     <AssemblyName>Demo</AssemblyName>

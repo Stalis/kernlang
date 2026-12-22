@@ -2,7 +2,7 @@
 
 Kern is a statically typed programming language that compiles directly to .NET 8 assemblies (ECMA-335 IL) with checked integer arithmetic, explicit nullability, `defer`, value/reference types, `ref struct`, `const` methods, generics, and direct CLR interoperability.
 
-> **Current state:** The compiler and SDK projects declare package version **0.2.0** and target **net8.0**. The current development tree implements the v0.2 language and CLR integration design. Package availability depends on the configured feed.
+> **Current state:** The compiler and SDK projects declare package version **0.1.7** and target **net8.0**. The current development tree includes features from the historical v0.2 language and CLR integration design; the future 0.2.0 direction is separate. Package availability depends on the configured feed.
 
 ## Documentation
 
@@ -36,7 +36,7 @@ See [CLI Reference](docs/tooling/cli.md) for all commands, flags, reference copy
 ### With `Kern.Sdk` (MSBuild / `dotnet`)
 
 ```xml
-<Project Sdk="Kern.Sdk/0.2.0">
+<Project Sdk="Kern.Sdk/0.1.7">
   <PropertyGroup>
     <OutputType>Exe</OutputType>
     <TargetFramework>net8.0</TargetFramework>
@@ -67,7 +67,7 @@ The files in [`examples/`](examples/) are numbered in a suggested learning order
 
 ```text
 src/Kern.Compiler/    Kern compiler & CLI tool (`kern`, net8.0, System.CommandLine + MetadataLoadContext)
-src/Kern.Sdk/         MSBuild project SDK (`Kern.Sdk/0.2.0`, bundles compiler under `tools/`)
+src/Kern.Sdk/         MSBuild project SDK (`Kern.Sdk/0.1.7`, bundles compiler under `tools/`)
 tests/Lexer/          Lexer unit tests
 tests/Parser/         Parser unit tests
 examples/             Runnable Kern examples, validated by the end-to-end tests
