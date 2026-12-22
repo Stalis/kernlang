@@ -53,7 +53,7 @@ flowchart TD
   2. **Check package versions**: reads `<Version>` from both `src/Kern.Compiler/Kern.Compiler.csproj` and `src/Kern.Sdk/Kern.Sdk.csproj` via `dotnet msbuild -getProperty:Version`. Fails if they differ, or if a tag push does not equal `v<version>`. Exports `KERN_VERSION` to `$GITHUB_ENV`.
   3. **Verify release commit is on `main`** *(only on `push` to `refs/tags/v*`)*: fetches `origin/main` and runs `git merge-base --is-ancestor "$GITHUB_SHA" origin/main` so releases can only be tagged from `main`.
   4. **Test lexer and parser**: runs `Lexer.csproj` and `Parser.csproj` in `Release` configuration.
-  5. **Test compiler end to end**: runs `dotnet msbuild tests/HelloWorld/HelloWorld.proj`.
+  5. **Test compiler end to end**: runs `dotnet msbuild tests/EndToEnd/EndToEnd.proj`.
   6. **Build tool and SDK packages**: packs `Kern.Compiler.csproj` and `Kern.Sdk.csproj` in `Release` configuration into `$GITHUB_WORKSPACE/artifacts/packages`. (Remember: `Kern.Sdk` bundles `Kern.Compiler` in `tools/` rather than referencing it as a NuGet dependency.)
   7. **Install and test packaged tool**: writes `$GITHUB_WORKSPACE/artifacts/NuGet.Config` pointing at `./packages`, installs `Kern.Compiler` version `$KERN_VERSION` to `$RUNNER_TEMP/kern-tool`, and runs `python3 tests/Cli/test_cli.py "$RUNNER_TEMP/kern-tool/kern"`.
   8. **Test packaged SDK and .NET interop**: runs `python3 tests/Sdk/test_sdk.py` and `python3 tests/Sdk/test_references.py` against `$GITHUB_WORKSPACE/artifacts/packages`.

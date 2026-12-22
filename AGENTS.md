@@ -56,7 +56,7 @@ Run commands from the repository root. Select the suites relevant to the change;
 ```sh
 dotnet run --project tests/Lexer/Lexer.csproj --configuration Release
 dotnet run --project tests/Parser/Parser.csproj --configuration Release
-dotnet msbuild tests/HelloWorld/HelloWorld.proj
+dotnet msbuild tests/EndToEnd/EndToEnd.proj
 ```
 
 For packaged CLI, SDK, and reference tests, follow [testing](docs/tooling/testing.md), including local package feed setup and required arguments. The end-to-end suite includes CLR interoperability; its numeric fixtures may require `DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1` on hosts with differing decimal formatting.
@@ -74,7 +74,7 @@ Add a regression test for each fixed compiler bug and positive and negative cove
 
 Update relevant documentation alongside changes to language behavior, compiler internals, CLI, SDK, build instructions, or documented limitations. Mark provisional behavior and unsupported cases clearly. Check historical plans against current code before relying on them.
 
-Create a commit after each self-contained, independently reviewable stage when its relevant documentation is updated and required checks pass. If a required check fails or cannot run, do not automatically commit that stage; report why. Include only changes belonging to the stage, and do not include pre-existing user changes without explicit permission. Explicit user instructions about committing take precedence.
+Create a commit after each self-contained, independently reviewable stage when its relevant documentation and examples have been updated as needed and required checks pass. Before each commit, check whether the changes require documentation or example updates and include those updates in the same commit. If a required check fails or cannot run, do not automatically commit that stage; report why. Include only changes belonging to the stage, and do not include pre-existing user changes without explicit permission. Explicit user instructions about committing take precedence.
 
 Do not push, create releases, install global tools, or make unrelated repository-wide changes unless requested. Do not include secrets, machine-local configuration, or generated build outputs in source changes.
 
@@ -93,5 +93,5 @@ Run Context7 CLI requests outside Codex's default sandbox. If a request fails wi
 
 - The requested change is complete within scope and respects existing compiler boundaries and conventions.
 - Relevant positive, negative, and regression tests are added or updated as appropriate.
-- Relevant documentation reflects behavior, decisions, and limitations.
+- Relevant documentation and examples reflect behavior, decisions, and limitations.
 - Report validation commands and outcomes, including failed or unrun checks, and any unresolved assumptions. Do not claim functionality is implemented or tested without evidence.

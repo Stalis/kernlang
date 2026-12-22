@@ -68,7 +68,8 @@ src/Kern.Compiler/    Kern compiler & CLI tool (`kern`, net8.0, System.CommandLi
 src/Kern.Sdk/         MSBuild project SDK (`Kern.Sdk/0.2.0`, bundles compiler under `tools/`)
 tests/Lexer/          Lexer unit tests
 tests/Parser/         Parser unit tests
-tests/HelloWorld/     End-to-end compile/run and diagnostic tests
+examples/             Runnable Kern examples, validated by the end-to-end tests
+tests/EndToEnd/       End-to-end compile/run and diagnostic tests
 tests/Assemblies/     C# <-> Kern interop library/consumer test harness
 tests/Cli/            Packaged `kern` tool tests (Python)
 tests/Sdk/            Packaged `Kern.Sdk` & ProjectReference/PackageReference tests (Python)
@@ -81,7 +82,7 @@ docs/                 Full English documentation (plus historical plans under do
 ```bash
 dotnet run --project tests/Lexer/Lexer.csproj --configuration Release
 dotnet run --project tests/Parser/Parser.csproj --configuration Release
-dotnet msbuild tests/HelloWorld/HelloWorld.proj
+dotnet msbuild tests/EndToEnd/EndToEnd.proj
 ```
 
 For testing the packaged `kern` tool and `Kern.Sdk` against a local NuGet feed, see [Testing](docs/tooling/testing.md).

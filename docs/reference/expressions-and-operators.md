@@ -10,4 +10,4 @@ Integer `+`, `-`, `*`, and narrowing conversions are checked. Numeric operands n
 
 Lambdas use `fn(x: i32) => x + 1` or a block body. Parameter types can come from a target delegate, including a contextual call argument. Without a target delegate, parameter types must be written explicitly. Referenced locals can be captured. The binder rejects captures of managed references and byref-like values. Method groups can carry explicit generic arguments, for example `var f: () -> i32 = identity<i32>`.
 
-For examples of new syntax, see [phase2.kern](../../tests/HelloWorld/phase2.kern) and [phase3.kern](../../tests/HelloWorld/phase3.kern).
+For examples of new syntax, see [phase2.kern](../../examples/phase2.kern) and [phase3.kern](../../examples/phase3.kern).

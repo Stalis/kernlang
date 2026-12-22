@@ -2,6 +2,7 @@
   <PropertyGroup>
     <Compiler>$(MSBuildThisFileDirectory)../../src/Kern.Compiler/Kern.Compiler.csproj</Compiler>
     <Scratch>$(MSBuildThisFileDirectory)obj/$([System.Guid]::NewGuid())</Scratch>
+    <ExamplesDir Condition="'$(ExamplesDir)' == ''">$(MSBuildThisFileDirectory)../../examples/</ExamplesDir>
   </PropertyGroup>
   <ItemGroup>
     <TestCase Include="phase3-closures">
@@ -511,13 +512,21 @@
     </RejectCase>
   </ItemGroup>
   <Target Name="Test">
+    <CallTarget Targets="ValidateExamples" />
     <Exec Command="dotnet build &quot;$(Compiler)&quot; --output &quot;$(Scratch)/compiler&quot;" />
     <MakeDir Directories="$(Scratch)" />
     <CallTarget Targets="RunCase;RejectSource;TestAssemblies" />
     <RemoveDir Directories="$(Scratch)" />
   </Target>
+  <Target Name="ValidateExamples">
+    <ItemGroup>
+      <UncoveredExample Include="$(ExamplesDir)**/*.kern" Exclude="@(TestCase->'$(ExamplesDir)%(Identity).kern')" />
+    </ItemGroup>
+    <Error Condition="'@(UncoveredExample)' != ''" Text="Examples without test cases: @(UncoveredExample, ', ')" />
+    <Error Condition="!Exists('$(ExamplesDir)%(TestCase.Identity).kern')" Text="Example not found for test case '%(TestCase.Identity)'." />
+  </Target>
   <Target Name="RunCase" Inputs="%(TestCase.Identity)" Outputs="$(Scratch)/%(TestCase.Identity).dll">
-    <Exec Command="dotnet &quot;$(Scratch)/compiler/Kern.Compiler.dll&quot; build &quot;$(MSBuildThisFileDirectory)%(TestCase.Identity).kern&quot; --output &quot;$(Scratch)&quot;" />
+    <Exec Command="dotnet &quot;$(Scratch)/compiler/Kern.Compiler.dll&quot; build &quot;$(ExamplesDir)%(TestCase.Identity).kern&quot; --output &quot;$(Scratch)&quot;" />
     <Exec Command="dotnet &quot;$(Scratch)/%(TestCase.Identity).dll&quot;" ConsoleToMSBuild="true">
       <Output TaskParameter="ConsoleOutput" PropertyName="Actual" />
     </Exec>

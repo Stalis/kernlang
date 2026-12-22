@@ -51,7 +51,7 @@ jobs:
           dotnet run --project tests/Parser/Parser.csproj --configuration Release
 
       - name: Test compiler end to end
-        run: dotnet msbuild tests/HelloWorld/HelloWorld.proj
+        run: dotnet msbuild tests/EndToEnd/EndToEnd.proj
 
       - name: Build tool and SDK packages
         run: |

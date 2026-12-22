@@ -7,6 +7,6 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../../src/Kern.Compiler/Kern.Compiler.csproj" />
-    <None Include="../HelloWorld/hello.kern" Link="hello.kern" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="../../examples/hello.kern" Link="hello.kern" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

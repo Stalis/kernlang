@@ -30,4 +30,4 @@ The original issue descriptions are preserved in the Git history before this doc
 
 A single positional source file without `--source-list` reports `line:column: message`. Multiple source files and source-list builds report `path(line,column): error KERN0001: message`. Compilation stops on an error and output publication follows successful emission.
 
-Existing tests under [Lexer](../../tests/Lexer/Program.cs), [Parser](../../tests/Parser/Program.cs), [HelloWorld](../../tests/HelloWorld/HelloWorld.proj), and [Assemblies](../../tests/Assemblies/) are the most precise executable examples of supported and rejected behavior.
+Existing tests under [Lexer](../../tests/Lexer/Program.cs), [Parser](../../tests/Parser/Program.cs), [EndToEnd](../../tests/EndToEnd/EndToEnd.proj), and [Assemblies](../../tests/Assemblies/) are the most precise executable examples of supported and rejected behavior.
