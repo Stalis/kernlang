@@ -67,7 +67,7 @@ var hash = (MemberCallSyntax)addition.Right;
 Equal("Hash", hash.Method.Text);
 Equal("Number.Parse", ((CallSyntax)hash.Receiver).Callee.ToString());
 
-var classes = Parse("fn main() { var item: Item = new Item() new Empty() } class Item { init() { print(\"built\") } } class Empty {}");
+var classes = Parse("fn main() { var item: Item = new Item() new Empty() } class Item { internal Item() { print(\"built\") } } class Empty {}");
 var ctor = ((CallStatementSyntax)classes.Aggregates[0].Constructor!.Body.Single()).Call;
 Equal("\"built\"", ctor.Arguments.Single().Token.Text);
 Equal<ConstructorSyntax?>(null, classes.Aggregates[1].Constructor);
@@ -80,7 +80,7 @@ var fieldClass = Parse("""
         public name: System.String
         count: Int32
         protected shared: Int32
-        init() { self.count = 1 }
+        Item() { self.count = 1 }
     }
     class Child: Item {}
     fn main() { print(new Item().name) }
@@ -98,7 +98,7 @@ var fieldAccess = (FieldAccessSyntax)fieldPrint.Arguments.Single();
 Equal("name", fieldAccess.Field.Text);
 Equal("Item", ((NewSyntax)fieldAccess.Receiver).ClassName.ToString());
 
-var parameterized = Parse("class Child: Parent { init(name: String, count: Int32): base(count + 1) {} }");
+var parameterized = Parse("class Child: Parent { Child(name: String, count: Int32): base(count + 1) {} }");
 var initializer = parameterized.Aggregates.Single().Constructor!;
 Equal("name", initializer.Parameters[0].Name.Text);
 Equal("Int32", initializer.Parameters[1].Type.ToString());
@@ -114,21 +114,130 @@ Equal("Item", copy.ReturnType!.ToString());
 Equal("other", ((ReturnSyntax)copy.Body.Single()).Value?.Token.Text);
 Equal<ExpressionSyntax?>(null, ((ReturnSyntax)methodClass.Methods[1].Body.Single()).Value);
 
-ExpectError("fn main() {\n print(1, )\n}", 2, 11, "Expected an expression, found ')'.");
+ExpectError("fn main() {\n print(1, ,)\n}", 2, 11, "Expected an expression, found ','.");
 ExpectError("fn main() { var n = }", 1, 21, "Expected an expression, found '}'.");
 ExpectError("fn main() {\n print(1)", 2, 10, "Expected '}', found end of input.");
-ExpectError("fn main() {} @", 1, 14, "Expected 'fn', found '@'.");
-ExpectError("fn main() { a..b() }", 1, 15, "Expected Identifier, found '.'.");
+ExpectError("fn main() {} @", 1, 15, "Expected Identifier, found end of input.");
+ExpectError("fn main() { a..b() }", 1, 14, "Expected '=', found '..'.");
 ExpectError("fn main() { a.() }", 1, 15, "Expected Identifier, found '('.");
 ExpectError("fn main() { var n: System. = 1 }", 1, 28, "Expected Identifier, found '='.");
 ExpectError("fn main() { foo(). }", 1, 20, "Expected Identifier, found '}'.");
 ExpectError("fn main() { foo().bar }", 1, 23, "Expected '=', found '}'.");
-ExpectError("class Item { init(x) {} } fn main() {}", 1, 20, "Expected ':', found ')'.");
+ExpectError("class Item { Item(x) {} } fn main() {}", 1, 20, "Expected ':', found ')'.");
 ExpectError("class A { pub x: Int32 }", 1, 15, "Expected ':', found 'x'.");
-ExpectError("class A { private x: Int32 }", 1, 19, "Expected ':', found 'x'.");
+Equal(MemberVisibility.Private, Parse("class A { private x: Int32 }").Aggregates.Single().Fields.Single().Visibility);
 ExpectError("class A { public : Int32 }", 1, 18, "Expected Identifier, found ':'.");
 ExpectError("class A { protected : Int32 }", 1, 21, "Expected Identifier, found ':'.");
 ExpectError("class A: {}", 1, 10, "Expected Identifier, found '{'.");
+ExpectError("class Item { init() {} }", 1, 14, "Use 'Item(...)' to declare a constructor.");
+ExpectError("fn f(x: i32) { return -x as i64 }", 1, 26, "Use parentheses when combining a unary operator with 'as'.");
+ExpectError("fn f() { try {} }", 1, 17, "Expected 'catch' or 'finally', found '}'.");
+var castForms = Parse("fn f(x: i32) { var a = (-x) as i64 var b = -(x as i64) }").Functions.Single().Body;
+Equal(true, ((VariableSyntax)castForms[0]).Initializer is CastSyntax { Operand: UnarySyntax });
+Equal(true, ((VariableSyntax)castForms[1]).Initializer is UnarySyntax { Operand: CastSyntax });
+var newlineReturn = Parse("fn f() { return /* comment\r\n */\r\n print(1,) }").Functions.Single().Body;
+Equal<ExpressionSyntax?>(null, ((ReturnSyntax)newlineReturn[0]).Value);
+Equal(1, ((CallStatementSyntax)newlineReturn[1]).Call.Arguments.Count);
+var genericForms = Parse("""
+    fn f() {
+        var a: Box<Box<i32>>=identity<Box<i32>>
+        var b = obj.Method<i32>
+        var c = make().Method<i32>
+        var d = a < b >> c
+        var e = a < Box<Thing>> b
+        var f = a < b >= c
+    }
+    """).Functions.Single().Body.Cast<VariableSyntax>().ToArray();
+Equal("Box<Box<i32>>", genericForms[0].Type!.Value.ToString());
+Equal(true, genericForms[0].Initializer is GenericNameSyntax);
+Equal(true, genericForms[1].Initializer is GenericNameSyntax);
+Equal(true, genericForms[2].Initializer is FieldAccessSyntax { TypeArguments.Count: 1 });
+Equal(true, genericForms[3].Initializer is BinarySyntax { Token.Text: "<", Right: BinarySyntax { Token.Text: ">>" } });
+Equal(true, genericForms[4].Initializer is BinarySyntax { Token.Text: "<" });
+Equal(true, genericForms[5].Initializer is BinarySyntax { Token.Text: ">=", Left: BinarySyntax { Token.Text: "<" } });
+var types = Parse("""
+    fn f(a: i32[]?[], b: i32[,], c: (() -> i32)?, d: () -> i32?, e: (i32, string,),) {
+        var m = new i32[2, 3,]
+        m[0, 1,] <<= 2
+    }
+    """).Functions.Single();
+Equal("i32[]?[]", types.Parameters[0].Type.ToString());
+Equal(new ArrayLayerSyntax(1, true), types.Parameters[0].Type.ArrayLayers![0]);
+Equal(new ArrayLayerSyntax(2, false), types.Parameters[1].Type.ArrayLayers!.Single());
+Equal("(() -> i32)?", types.Parameters[2].Type.ToString());
+Equal("() -> i32?", types.Parameters[3].Type.ToString());
+Equal(2, types.Parameters[4].Type.TupleElements!.Count);
+Equal(2, ((NewArraySyntax)((VariableSyntax)types.Body[0]).Initializer).Lengths.Count);
+Equal(2, ((IndexSyntax)((AssignmentSyntax)types.Body[1]).Target).Indices.Count);
+Equal("<<=", ((AssignmentSyntax)types.Body[1]).Operator!.Value.Text);
+
+var declarations = Parse("""
+    @Tag internal readonly struct Record {
+        static Record() {}
+        public Record(id: i32 = 1,) {}
+        private id: i32 { get; private set; }
+        public self[index: i32,]: string { get { return "" } }
+        public static operator +(a: Record, b: Record): Record { return a }
+        fn Contracts.I<i32>.Method(@Tag value: in i32, rest: params i32[],): @Tag i32 { return value }
+        fn Record(): string { return "" }
+    }
+    public interface I<out T, in U,> where T: class, {
+        fn make(): T
+        fn consume(x: U)
+    }
+    public class Child<T,>: Base<T,>, I<T, T>, where T: class, {}
+    enum Flags: u8 { None = 0x00, }
+    @DllImport("libc", EntryPoint: "puts",) extern fn puts(s: string): i32
+    """);
+var record = declarations.Aggregates[0];
+Equal(DeclarationModifiers.Readonly, record.Modifiers);
+Equal(0, record.StaticConstructor!.Parameters.Count);
+Equal(MemberVisibility.Public, record.Constructor!.Visibility);
+Equal(true, record.Constructor.Parameters[0].Default is AtomSyntax);
+Equal(MemberVisibility.Private, record.Properties[0].Accessors[1].Visibility);
+Equal("index", record.Properties[1].IndexParameters.Single().Name.Text);
+Equal(true, record.Methods[0].IsOperator);
+Equal("Contracts.I<i32>", record.Methods[1].ExplicitInterface!.Value.ToString());
+Equal(ParameterModifier.In, record.Methods[1].Parameters[0].Modifier);
+Equal(ParameterModifier.Params, record.Methods[1].Parameters[1].Modifier);
+Equal("Tag", record.Methods[1].ReturnAttributes.Single().Name.ToString());
+Equal("Record", record.Methods[2].Name.Text);
+Equal(Variance.Out, declarations.Interfaces.Single().GenericParameters[0].Variance);
+Equal(2, declarations.Interfaces.Single().Methods.Count);
+Equal(2, declarations.Aggregates[1].Bases.Count);
+Equal("u8", declarations.Enums.Single().UnderlyingType!.Value.ToString());
+Equal(DeclarationModifiers.Extern, declarations.Functions.Single().Modifiers);
+
+var flow = Parse("""
+    fn f() {
+        for i in 0..=2 { defer print(i) }
+        var result = try { log() read() } catch e: Error when e.Code > 0 { throw } catch { "" } finally { log() }
+        match result { s: string when s.Length > 0 => log(s), _ => log(""), }
+        if result is string value { log(value) }
+        var plus = fn(x,) => x + 1
+        var typed = fn(x: i32): i32 { return x }
+        const (x, y,) = (1, 2,)
+        f(ref x, out y, out var z, out _, in z, other: false,)
+    }
+    """).Functions.Single().Body;
+Equal("..=", ((RangeSyntax)((ForSyntax)flow[0]).Source).Operator.Text);
+var handler = (TrySyntax)((VariableSyntax)flow[1]).Initializer;
+Equal(1, handler.Body.Block.Statements.Count);
+Equal(true, handler.Body.Value is CallSyntax);
+Equal(2, handler.Catches.Count);
+Equal(true, handler.Catches[0].Guard is BinarySyntax);
+Equal<ExpressionSyntax?>(null, ((ThrowSyntax)handler.Catches[0].Body.Block.Statements.Single()).Value);
+Equal(2, ((MatchSyntax)((ExpressionStatementSyntax)flow[2]).Expression).Arms.Count);
+Equal("value", ((IsPatternSyntax)((IfSyntax)flow[3]).Condition).Name!.Value.Text);
+Equal(true, ((VariableSyntax)flow[4]).Initializer is LambdaSyntax { ExpressionBody: BinarySyntax });
+Equal(true, ((VariableSyntax)flow[5]).Initializer is LambdaSyntax { Body.Statements.Count: 1 });
+Equal(2, ((DestructureSyntax)flow[6]).Names.Count);
+var arguments = ((CallStatementSyntax)flow[7]).Call.Arguments;
+Equal(true, arguments[0] is RefSyntax);
+Equal(ArgumentModifier.OutVariable, ((ArgumentSyntax)arguments[2]).Modifier);
+Equal(ArgumentModifier.OutDiscard, ((ArgumentSyntax)arguments[3]).Modifier);
+Equal(ArgumentModifier.In, ((ArgumentSyntax)arguments[4]).Modifier);
+Equal("other", ((ArgumentSyntax)arguments[5]).Name!.Value.Text);
 Console.WriteLine("Parser checks passed.");
 
 var bound = KernBinder.Bind(Parse("""
@@ -153,11 +262,105 @@ Equal(typeof(int), abs.Method.GetParameters().Single().ParameterType);
 Equal(new SourcePosition(3, 9), abs.Span.Start);
 ExpectBindingError("fn main() { var n: Int32 = 2147483648 }",
     "1:28: Numeric literal '2147483648' is out of range for Int32.");
+var extendedLiteral = KernBinder.Bind(Parse("fn main() { var n = 0x2a }"));
+Equal(42L, ((BoundInteger)((BoundDeclaration)extendedLiteral.EntryPoint!.Body.Single()).Value).Value);
+ExpectBindingError("fn main() { const n = 42 n = 7 }", "1:26: Cannot reassign const variable 'n'.");
+ExpectBindingError("fn main() { throw }", "1:13: Bare throw is only valid inside a catch handler.");
+ExpectBindingError("fn main() { var f = fn(x) => x }", "1:24: Lambda parameter requires a type or a target delegate.");
+
+var phase3Program = KernBinder.Bind(Parse("""
+    import System
+    @Obsolete("test") public class C : Contract {
+        public property: i32 { get; private set; }
+        fn Contract.make(): i32 { return 1 }
+    }
+    interface Contract { fn make(): i32 }
+    interface Producer<out T> { fn make(): T }
+    public fn pending(grid: i32[,]): i64 {
+        var callback = fn() => grid.Length
+        return try { callback() } catch e: Exception when true { 0 }
+    }
+    fn main() {}
+    """));
+Equal(1, phase3Program.Attributes.Count);
+Equal(1, phase3Program.Aggregates.Single().Properties.Count);
+Equal("make", phase3Program.Aggregates.Single().Methods.Single().ExplicitKernMethod!.Name);
+Equal(2, phase3Program.Functions.Single(f => f.Name == "pending").Parameters.Single().Type.ArrayRank);
+var phase3Image = KernIlEmitter.Emit(phase3Program, "Phase3Test");
+var phase3Assembly = System.Reflection.Assembly.Load(phase3Image.ToArray());
+var phase3Type = phase3Assembly.GetType("C", throwOnError: true)!;
+Equal(true, phase3Type.GetCustomAttributesData().Any(attribute => attribute.AttributeType.FullName == "System.ObsoleteAttribute"));
+Equal(true, phase3Type.GetProperty("property")!.GetSetMethod(true)!.IsPrivate);
+Equal(1, phase3Type.GetInterfaceMap(phase3Assembly.GetType("Contract")!).TargetMethods.Length);
+var pending = phase3Assembly.GetType("<KernProgram>")!.GetMethod("pending")!;
+Equal(6L, pending.Invoke(null, [new int[2, 3]]));
+
+ExpectBindingError("class Hidden { Hidden() {} } fn main() { new Hidden() }",
+    "1:46: Type 'Hidden' has no accessible constructor.");
+ExpectBindingError("class Base { protected Base() {} } class Child: Base { fn bad() { new Base() } } fn main() {}",
+    "1:71: Type 'Base' has no accessible constructor.");
+var visibilityProgram = KernBinder.Bind(Parse("""
+    public class Base {
+        protected Base() {}
+        internal value: i32
+        internal fn read(): i32 { return self.value }
+    }
+    internal class Child: Base {
+        Child() {}
+        public fn make(): Child { return new Child() }
+    }
+    public class Default {}
+    public enum PublicEnum { A }
+    enum HiddenEnum { A }
+    public interface PublicContract {}
+    internal interface HiddenContract {}
+    public fn api(): i32 { return hidden() }
+    fn hidden(): i32 { return 42 }
+    fn main() { new Default() }
+    """));
+var visibilityAssembly = System.Reflection.Assembly.Load(KernIlEmitter.Emit(visibilityProgram, "VisibilityTest").ToArray());
+var publicBase = visibilityAssembly.GetType("Base", throwOnError: true)!;
+var internalChild = visibilityAssembly.GetType("Child", throwOnError: true)!;
+var allInstance = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+var internalStatic = System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic;
+Equal(true, publicBase.IsPublic);
+Equal(true, publicBase.GetConstructors(allInstance).Single().IsFamily);
+Equal(true, publicBase.GetField("value", allInstance)!.IsAssembly);
+Equal(true, publicBase.GetMethod("read", allInstance)!.IsAssembly);
+Equal(false, internalChild.IsPublic);
+Equal(true, internalChild.GetConstructors(allInstance).Single().IsPrivate);
+Equal(true, visibilityAssembly.GetType("Default")!.GetConstructor(Type.EmptyTypes)!.IsPublic);
+Equal(true, visibilityAssembly.GetType("PublicEnum")!.IsPublic);
+Equal(false, visibilityAssembly.GetType("HiddenEnum")!.IsPublic);
+Equal(true, visibilityAssembly.GetType("PublicContract")!.IsPublic);
+Equal(false, visibilityAssembly.GetType("HiddenContract")!.IsPublic);
+var routineContainer = visibilityAssembly.EntryPoint!.DeclaringType!;
+Equal(true, routineContainer.IsPublic);
+Equal(true, routineContainer.GetMethod("hidden", internalStatic)!.IsAssembly);
+Equal(42, routineContainer.GetMethod("api")!.Invoke(null, null));
+visibilityAssembly.EntryPoint.Invoke(null, null);
+
+var genericDelegateProgram = KernBinder.Bind(Parse("""
+    fn identity<T>(): i32 { return 6 }
+    class Factory {
+        public fn value<T>(): i32 { return 7 }
+    }
+    public fn run(): i32 {
+        var factory = new Factory()
+        var free: () -> i32 = identity<i32>
+        var member: () -> i32 = factory.value<i32>
+        var chained: () -> i32 = new Factory().value<i32>
+        return free() + member() + chained()
+    }
+    fn main() {}
+    """));
+var genericDelegateAssembly = System.Reflection.Assembly.Load(KernIlEmitter.Emit(genericDelegateProgram, "GenericDelegateTest").ToArray());
+Equal(20, genericDelegateAssembly.EntryPoint!.DeclaringType!.GetMethod("run")!.Invoke(null, null));
 Console.WriteLine("Binder checks passed.");
 
 var unwind = KernBinder.Bind(Parse("""
     fn main() {
-        defer { print("outer") }
+        defer print("outer")
         defer { print("inner") }
         System.Int32.Parse("not a number")
     }
@@ -203,9 +406,9 @@ Console.WriteLine("CLR value type metadata checks passed.");
 
 var arrayProgram = KernBinder.Bind(Parse("""
     fn main() {}
-    fn make(n: Int32): i64[][] { return new i64[n][] }
-    fn read(items: i64[], index: i64): i64 { return items[index] }
-    fn write(items: i64[], index: i64) { items[index] = 42 }
+    public fn make(n: Int32): i64[][] { return new i64[n][] }
+    public fn read(items: i64[], index: i64): i64 { return items[index] }
+    public fn write(items: i64[], index: i64) { items[index] = 42 }
     """));
 var arrayImage = KernIlEmitter.Emit(arrayProgram, "ArrayTest");
 var arrayMethods = System.Reflection.Assembly.Load(arrayImage.ToArray()).EntryPoint!.DeclaringType!;
@@ -224,10 +427,10 @@ Console.WriteLine("CLR array signature and bounds checks passed.");
 
 var interfaceProgram = KernBinder.Bind(Parse("""
     interface Empty {}
-    interface I { fn get(): i64; }
+    public interface I { fn get(): i64; }
     enum State { Ready }
     class C: I, Empty { public fn get(): i64 { return 42 } }
-    fn makeContract(): I { return new C() }
+    public fn makeContract(): I { return new C() }
     fn main() {}
     """));
 var interfaceImage = KernIlEmitter.Emit(interfaceProgram, "InterfaceTest");
@@ -279,7 +482,7 @@ var consoleOutDecl = (BoundDeclaration)consoleOutProgram.EntryPoint!.Body.Single
 Equal(typeof(TextWriter).FullName, consoleOutDecl.Variable.Type.ClrType?.FullName);
 var indexProgram = KernBinder.Bind(Parse("""
     fn main() {}
-    fn at(text: string, index: Int32): char { return text[index] }
+    public fn at(text: string, index: Int32): char { return text[index] }
     """));
 var indexImage = KernIlEmitter.Emit(indexProgram, "ClrIndexerTest");
 var at = System.Reflection.Assembly.Load(indexImage.ToArray()).EntryPoint!.DeclaringType!.GetMethod("at")!;
@@ -292,14 +495,14 @@ Console.WriteLine("CLR property and indexer checks passed.");
 var moduleA = Parse("""
     module Alpha
     import Beta
-    class Item { public value: i32 init(v: i32) { self.value = v } }
+    class Item { public value: i32 internal Item(v: i32) { self.value = v } }
     fn makeFromBeta(v: i32): Beta.Item { return new Beta.Item(v + 1) }
     fn shared(): i32 { return 10 }
     """);
 var moduleB = Parse("""
     module Beta
     import Alpha
-    class Item { public value: i32 init(v: i32) { self.value = v } }
+    class Item { public value: i32 internal Item(v: i32) { self.value = v } }
     fn makeFromAlpha(v: i32): Alpha.Item { return new Alpha.Item(v + 2) }
     fn shared(): i32 { return 20 }
     """);
@@ -307,7 +510,7 @@ var moduleApp = Parse("""
     module App
     import Alpha
     import Beta as B
-    fn run(): i32 {
+    public fn run(): i32 {
         var a = Alpha.makeFromBeta(1)
         var b = B.makeFromAlpha(2)
         return a.value + b.value + Alpha.shared() + B.shared()
@@ -379,12 +582,12 @@ Console.WriteLine("Module and import checks passed.");
 // Issue #3: checked arithmetic overflow, unary negation overflow, explicit numeric & null checks.
 var overflowProgram = KernBinder.Bind(Parse("""
     fn main() {}
-    fn addI32(a: i32, b: i32): i32 { return a + b }
-    fn mulU8(a: u8, b: u8): u8 { return a * b }
-    fn negI8(a: i8): i8 { return -a }
-    fn narrowToU8(a: i32): u8 { return a as u8 }
-    fn forceNonNull(s: string?): string { return s as string }
-    fn unwrapInt(n: i32?): i32 { return n as i32 }
+    public fn addI32(a: i32, b: i32): i32 { return a + b }
+    public fn mulU8(a: u8, b: u8): u8 { return a * b }
+    public fn negI8(a: i8): i8 { return -a }
+    public fn narrowToU8(a: i32): u8 { return a as u8 }
+    public fn forceNonNull(s: string?): string { return s as string }
+    public fn unwrapInt(n: i32?): i32 { return n as i32 }
     """));
 var overflowImage = KernIlEmitter.Emit(overflowProgram, "OverflowTest");
 var overflowMethods = System.Reflection.Assembly.Load(overflowImage.ToArray()).EntryPoint!.DeclaringType!;

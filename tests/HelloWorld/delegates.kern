@@ -2,7 +2,7 @@ fn doubleValue(x: i32): i32 { return x * 2 }
 
 class Multiplier {
     public factor: i32
-    init(factor: i32) { self.factor = factor }
+    internal Multiplier(factor: i32) { self.factor = factor }
     public fn scale(x: i32): i32 { return self.factor * x }
 }
 

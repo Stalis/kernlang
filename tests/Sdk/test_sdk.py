@@ -33,6 +33,7 @@ with tempfile.TemporaryDirectory(prefix="kern sdk ") as temporary:
     dotnet("build", str(project))
     assembly = root / "bin/Debug/net8.0/Demo.dll"
     assert assembly.exists()
+    assert assembly.with_suffix(".pdb").exists()
     assert dotnet(str(assembly)).strip() == "42"
     assert dotnet("run", "--project", str(project)).strip().endswith("42")
     other.write_text('fn answer(): i64 { return absent }')
@@ -49,10 +50,12 @@ with tempfile.TemporaryDirectory(prefix="kern sdk ") as temporary:
     assert dotnet(str(assembly)).strip() == "43"
     dotnet("clean", str(project))
     assert not assembly.exists()
+    assert not assembly.with_suffix(".pdb").exists()
     project.write_text('<Project Sdk="' + sdk + '"><PropertyGroup><OutputType>Library</OutputType><Version>2.3.4-beta</Version></PropertyGroup></Project>')
     (root / "main.kern").unlink()
     dotnet("build", str(project))
     assert (root / "bin/Debug/net8.0/App.dll").exists()
+    assert (root / "bin/Debug/net8.0/App.pdb").exists()
     assert not (root / "bin/Debug/net8.0/App.runtimeconfig.json").exists()
     ver_check = root / "VerCheck.csproj"
     ver_check.write_text('<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net8.0</TargetFramework></PropertyGroup></Project>')

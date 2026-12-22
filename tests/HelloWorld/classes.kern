@@ -9,7 +9,7 @@ fn main() {
 }
 
 class Greeter {
-    init() {
+    internal Greeter() {
         announce()
         var empty = new Empty()
         print(empty.ToString())
@@ -23,7 +23,7 @@ fn announce() {
 class Empty {}
 
 class Program {
-    init() {
+    internal Program() {
         print("user Program")
     }
 }

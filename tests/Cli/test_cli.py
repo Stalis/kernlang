@@ -29,14 +29,18 @@ with tempfile.TemporaryDirectory(prefix="kern cli ") as directory:
     invoke("build", source, cwd=cwd)
     assembly = cwd / "bin" / "hello world.dll"
     config = cwd / "bin" / "hello world.runtimeconfig.json"
-    assert assembly.exists() and config.exists()
+    symbols = assembly.with_suffix(".pdb")
+    assert assembly.exists() and config.exists() and symbols.exists()
+    first_build = (assembly.read_bytes(), symbols.read_bytes())
+    invoke("build", source, cwd=cwd)
+    assert (assembly.read_bytes(), symbols.read_bytes()) == first_build
     assert invoke("run", source, cwd=cwd).stdout.strip() == "first"
     source.write_text('fn main() { print("second") }')
     assert invoke("run", source, cwd=cwd).stdout.strip() == "second"
-    previous = assembly.read_bytes()
+    previous = (assembly.read_bytes(), symbols.read_bytes())
     source.write_text('fn main() { missing() }')
     invoke("run", source, cwd=cwd, code=1)
-    assert assembly.read_bytes() == previous
+    assert (assembly.read_bytes(), symbols.read_bytes()) == previous
     source.write_text('fn answer(): Int32 { return 42 }')
     invoke("build", source, "--library", cwd=cwd)
     assert assembly.exists() and not config.exists()

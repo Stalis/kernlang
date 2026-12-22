@@ -10,11 +10,13 @@ public class KernLexer(StringReader reader) : Lexer(reader)
         if (PeekChar() is not char first)
             return new Token { Kind = TokenKind.EOF, Position = start, Text = string.Empty };
 
+        if (char.IsAsciiDigit(first))
+            return ReadNumber(start);
+
         var (kind, text) = first switch
         {
             _ when char.IsWhiteSpace(first) => (TokenKind.Whitespace, ReadRun(char.IsWhiteSpace)),
             _ when first == '_' || char.IsLetter(first) => ReadWord(),
-            _ when char.IsAsciiDigit(first) => (TokenKind.LiteralNumber, ReadNumber()),
             '"' or '\'' => ReadQuoted(first),
             '/' when PeekChar(1) == '/' => (TokenKind.Comment, ReadRun(c => c is not ('\r' or '\n'))),
             '/' when PeekChar(1) == '*' => ReadBlockComment(),
@@ -31,37 +33,86 @@ public class KernLexer(StringReader reader) : Lexer(reader)
             or "init" or "new" or "base" or "public" or "protected" or "true" or "false"
             or "else" or "while" or "break" or "continue" or "defer" or "enum" or "interface"
             or "virtual" or "override" or "null" or "as" or "module" or "import" or "where" or "ref"
+            or "internal" or "private" or "static" or "abstract" or "sealed" or "readonly" or "extern" or "operator"
+            or "out" or "in" or "params" or "try" or "catch" or "when" or "finally" or "throw" or "for" or "match" or "is"
             ? TokenKind.Keyword
             : TokenKind.Identifier;
         return (kind, text);
     }
 
-    private string ReadNumber()
+    private Token ReadNumber(SourcePosition start)
     {
         var text = new StringBuilder();
-        TakeWhile(text, char.IsAsciiDigit);
-        if (PeekChar() == '.' && IsDigitAt(1))
+        var radix = PeekChar() == '0' ? PeekChar(1) switch
+        {
+            'x' or 'X' => 16,
+            'b' or 'B' => 2,
+            'o' or 'O' => 8,
+            _ => 10,
+        } : 10;
+
+        if (radix != 10)
         {
             Take(text);
-            TakeWhile(text, char.IsAsciiDigit);
+            Take(text);
         }
 
-        if (PeekChar() is 'e' or 'E')
+        bool IsDigit(char c) => radix == 16
+            ? char.IsAsciiHexDigit(c)
+            : c >= '0' && c < '0' + radix;
+
+        var valid = ReadDigits(text, IsDigit);
+        var real = false;
+        if (radix == 10 && PeekChar() == '.' && PeekChar(1) is char next && char.IsAsciiDigit(next))
         {
-            var hasSign = PeekChar(1) is '+' or '-';
-            if (IsDigitAt(hasSign ? 2 : 1))
-            {
+            Take(text);
+            valid &= ReadDigits(text, IsDigit);
+            real = true;
+        }
+        if (radix == 10 && PeekChar() is 'e' or 'E')
+        {
+            Take(text);
+            if (PeekChar() is '+' or '-')
                 Take(text);
-                if (hasSign)
-                    Take(text);
-                TakeWhile(text, char.IsAsciiDigit);
-            }
+            valid &= ReadDigits(text, IsDigit);
+            real = true;
         }
 
-        return text.ToString();
+        var suffixStart = text.Length;
+        TakeWhile(text, c => c == '_' || char.IsLetterOrDigit(c));
+        var literal = text.ToString();
+        var suffix = literal[suffixStart..];
+        valid &= suffix switch
+        {
+            "" => true,
+            "u" or "i64" => !real,
+            "f" or "d" or "m" => radix == 10,
+            _ => false,
+        };
+        return new Token
+        {
+            Kind = valid ? TokenKind.LiteralNumber : TokenKind.BadToken,
+            Position = start,
+            Text = literal,
+        };
     }
 
-    private bool IsDigitAt(int offset) => PeekChar(offset) is char c && char.IsAsciiDigit(c);
+    private bool ReadDigits(StringBuilder text, Func<char, bool> isDigit)
+    {
+        var hasDigit = false;
+        var valid = true;
+        var previousWasDigit = false;
+        while (PeekChar() is char c && (isDigit(c) || c == '_'))
+        {
+            if (c == '_')
+                valid &= previousWasDigit;
+            else
+                hasDigit = true;
+            previousWasDigit = c != '_';
+            Take(text);
+        }
+        return valid && hasDigit && previousWasDigit;
+    }
 
     private (TokenKind, string) ReadQuoted(char quote)
     {
@@ -125,22 +176,35 @@ public class KernLexer(StringReader reader) : Lexer(reader)
             ';' => TokenKind.Semicolon,
             '.' => TokenKind.Dot,
             '?' => TokenKind.Question,
+            '@' => TokenKind.At,
             '+' or '-' or '*' or '/' or '%' or '=' or '!' or '<' or '>' or '&' or '|' or '^' or '~' => TokenKind.Operator,
             _ => TokenKind.BadToken,
         };
 
-        if (first == '-' && PeekChar() == '>')
+        if (PeekChar() is char second)
         {
-            ReadChar();
-            return (TokenKind.Arrow, "->");
-        }
-
-        if (PeekChar() is char second &&
-            ((second == '=' && first is ('=' or '!' or '<' or '>')) ||
-             (second == first && first is ('&' or '|'))))
-        {
-            ReadChar();
-            return (kind, $"{first}{second}");
+            if (second == '>' && first is '-' or '=')
+            {
+                ReadChar();
+                return first == '-' ? (TokenKind.Arrow, "->") : (TokenKind.FatArrow, "=>");
+            }
+            if (second == '.' && first == '.')
+            {
+                ReadChar();
+                return (TokenKind.Operator, TryReadChar('=') ? "..=" : "..");
+            }
+            if (second == first && first is '<' or '>')
+            {
+                ReadChar();
+                var shift = new string(first, 2);
+                return (TokenKind.Operator, TryReadChar('=') ? shift + "=" : shift);
+            }
+            if ((second == '=' && first is '=' or '!' or '<' or '>' or '+' or '-' or '*' or '/' or '%' or '&' or '|' or '^') ||
+                (second == first && first is '&' or '|'))
+            {
+                ReadChar();
+                return (kind, $"{first}{second}");
+            }
         }
 
         return (kind, first.ToString());

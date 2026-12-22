@@ -4,7 +4,7 @@ using System.Reflection.Metadata.Ecma335;
 
 namespace Kern.Compiler;
 
-public sealed class KernIlEmitter : IlEmitter
+public sealed partial class KernIlEmitter : IlEmitter
 {
     private readonly Dictionary<BoundRoutine, MethodDefinitionHandle> methods = new();
     private readonly Dictionary<BoundAggregate, TypeDefinitionHandle> types = new();
@@ -15,20 +15,41 @@ public sealed class KernIlEmitter : IlEmitter
     private readonly string assemblyName;
     private readonly bool library;
 
-    private KernIlEmitter(string assemblyName, bool library, Version? assemblyVersion = null) : base(assemblyName, library, customDefaultModule: true, assemblyVersion)
+    private KernIlEmitter(string assemblyName, bool library, Version? assemblyVersion, Guid mvid, PortableSymbols? symbols = null)
+        : base(assemblyName, library, customDefaultModule: true, assemblyVersion, mvid)
+
     {
         this.assemblyName = assemblyName;
         this.library = library;
+        this.symbols = symbols;
     }
 
+    private readonly PortableSymbols? symbols;
+
     public static BlobBuilder Emit(BoundProgram program, string assemblyName, Version? assemblyVersion = null) =>
-        new KernIlEmitter(assemblyName, program.EntryPoint is null, assemblyVersion).EmitProgram(program);
+        EmitCore(program, assemblyName, assemblyVersion, null).Image;
+
+    public static KernEmission EmitWithSymbols(BoundProgram program, string assemblyName,
+        IReadOnlyList<KernDebugDocument> documents, Version? assemblyVersion = null) =>
+        EmitCore(program, assemblyName, assemblyVersion, new PortableSymbols(documents));
+
+    private static KernEmission EmitCore(BoundProgram program, string assemblyName, Version? assemblyVersion, PortableSymbols? symbols)
+    {
+        // Derive the module identity from the PE without debug links, independently of source paths.
+        var library = program.EntryPoint is null;
+        var canonical = new KernIlEmitter(assemblyName, library, assemblyVersion, Guid.Empty).EmitProgram(program);
+        var mvid = DeterministicContentId(canonical.GetBlobs()).Guid;
+        var image = new KernIlEmitter(assemblyName, library, assemblyVersion, mvid, symbols).EmitProgram(program);
+        return new KernEmission(image, symbols?.Image);
+    }
 
     private BlobBuilder EmitProgram(BoundProgram program)
     {
         var modules = program.Modules.Count > 0
             ? program.Modules
             : [new BoundModule(null, program.Functions, program.Aggregates, program.Enums, program.Interfaces)];
+
+        PlanClosures(modules);
 
         // Reserve TypeDef and MethodDef rows in exact emission order, including forward references.
         var nextType = 0;
@@ -41,10 +62,10 @@ public sealed class KernIlEmitter : IlEmitter
                    module.Enums.Any(t => t.Name == "Module") ||
                    module.Interfaces.Any(t => t.Name == "Module") ? "__Module" : "Module");
             var ns = module.Name is null ? (library ? "Kern" : null) : module.Name;
-            var isPublic = module.Name is not null || library;
+            var isPublic = module.Functions.Any(function => function.Visibility == MemberVisibility.Public);
             moduleTypes.Add(module, (ns, typeName, isPublic));
             nextType++;
-            foreach (var function in module.Functions)
+            foreach (var function in module.Functions.Where(function => !lambdaEnvironments.ContainsKey(function)))
                 methods.Add(function, MetadataTokens.MethodDefinitionHandle(nextMethod++));
         }
 
@@ -56,7 +77,7 @@ public sealed class KernIlEmitter : IlEmitter
                 var ctors = type.Constructors.Count > 0 ? type.Constructors : [type.Constructor];
                 foreach (var ctor in ctors)
                     methods.Add(ctor, MetadataTokens.MethodDefinitionHandle(nextMethod++));
-                foreach (var method in type.Methods)
+                foreach (var method in AggregateMethods(type))
                     methods.Add(method, MetadataTokens.MethodDefinitionHandle(nextMethod++));
             }
         }
@@ -79,6 +100,8 @@ public sealed class KernIlEmitter : IlEmitter
             }
         }
 
+        ReserveClosureTypes(ref nextType, ref nextMethod);
+
         // Emit TypeDefs: module static classes first (matching reserved row order).
         var methodCursor = 1;
         var firstField = 1;
@@ -89,7 +112,7 @@ public sealed class KernIlEmitter : IlEmitter
                 MetadataTokens.FieldDefinitionHandle(firstField));
             if (module.Functions.Any(f => f.IsExtension))
                 RecordExtensionAttribute(moduleHandle);
-            methodCursor += module.Functions.Count;
+            methodCursor += module.Functions.Count(function => !lambdaEnvironments.ContainsKey(function));
         }
 
         foreach (var module in modules)
@@ -103,11 +126,13 @@ public sealed class KernIlEmitter : IlEmitter
                         : type.ClrBaseClass is { } clrParent ? GetClrBaseHandle(clrParent, type.BaseType) : default;
                 var firstCtor = type.Constructors.Count > 0 ? type.Constructors[0] : type.Constructor;
                 var typeHandle = DefineAggregate(type.ClrName, methods[firstCtor], MetadataTokens.FieldDefinitionHandle(firstField),
-                    baseHandle, type.IsStruct, type.Namespace);
+                    baseHandle, type.IsStruct, type.Visibility == MemberVisibility.Public, type.Namespace, type.Modifiers);
                 if (type.IsRefStruct)
                     RecordIsByRefLike(typeHandle);
+                if (type.Modifiers.HasFlag(DeclarationModifiers.Readonly))
+                    RecordIsReadOnly(typeHandle);
                 EmitGenericParameters(typeHandle, type.TypeParameters);
-                firstField += type.Fields.Count;
+                firstField += type.Fields.Count + type.Properties.Count(HasBackingField);
             }
         }
 
@@ -121,13 +146,24 @@ public sealed class KernIlEmitter : IlEmitter
                     {
                         MemberVisibility.Public => FieldAttributes.Public,
                         MemberVisibility.Protected => FieldAttributes.Family,
+                        MemberVisibility.Internal => FieldAttributes.Assembly,
                         _ => FieldAttributes.Private,
                     };
+                    if (field.IsStatic)
+                        access |= FieldAttributes.Static;
+                    if (field.IsInitOnly)
+                        access |= FieldAttributes.InitOnly;
                     var handle = DefineField(field.Name, ToSlot(field.Type), access);
                     fields.Add(field, handle);
                     EmitNullableMetadata(handle, field.Type);
-                    if (field.Type.IsConst)
+                    if (field.Type.IsConst || field.IsInitOnly)
                         RecordConstAttribute(handle);
+                }
+                foreach (var property in type.Properties.Where(HasBackingField))
+                {
+                    var attributes = FieldAttributes.Private | (property.IsStatic ? FieldAttributes.Static : 0);
+                    var backing = DefineField($"<{property.Name}>k__BackingField", ToSlot(property.Type), attributes);
+                    backingFields.Add(property, backing);
                 }
             }
         }
@@ -137,7 +173,7 @@ public sealed class KernIlEmitter : IlEmitter
             foreach (var type in module.Enums)
             {
                 DefineEnum(type.Name, enumTypes[type], MetadataTokens.MethodDefinitionHandle(firstInterfaceMethod),
-                    MetadataTokens.FieldDefinitionHandle(firstField), type.Members, type.Namespace);
+                    MetadataTokens.FieldDefinitionHandle(firstField), type.Members, type.Underlying, type.Visibility == MemberVisibility.Public, type.Namespace);
                 firstField += 1 + type.Members.Count;
             }
         }
@@ -149,11 +185,13 @@ public sealed class KernIlEmitter : IlEmitter
             {
                 var ifaceMethods = contract.AllMethods.Count > 0 ? contract.AllMethods : contract.Methods.Values.ToArray();
                 var ifaceHandle = DefineInterface(contract.ClrName, MetadataTokens.MethodDefinitionHandle(interfaceMethodRow),
-                    MetadataTokens.FieldDefinitionHandle(firstField), contract.Namespace);
+                    MetadataTokens.FieldDefinitionHandle(firstField), contract.Visibility == MemberVisibility.Public, contract.Namespace);
                 EmitGenericParameters(ifaceHandle, contract.TypeParameters);
                 interfaceMethodRow += ifaceMethods.Count;
             }
         }
+
+        DefineClosureTypes(firstField);
 
         foreach (var module in modules)
         {
@@ -188,7 +226,7 @@ public sealed class KernIlEmitter : IlEmitter
 
         foreach (var module in modules)
         {
-            foreach (var function in module.Functions)
+            foreach (var function in module.Functions.Where(function => !lambdaEnvironments.ContainsKey(function)))
                 EmitRoutine(function);
         }
 
@@ -199,7 +237,7 @@ public sealed class KernIlEmitter : IlEmitter
                 var ctors = type.Constructors.Count > 0 ? type.Constructors : [type.Constructor];
                 foreach (var ctor in ctors)
                     EmitRoutine(ctor);
-                foreach (var method in type.Methods)
+                foreach (var method in AggregateMethods(type))
                     EmitRoutine(method);
             }
         }
@@ -215,13 +253,16 @@ public sealed class KernIlEmitter : IlEmitter
                         method.Result.IsVoid ? null : ToSlot(method.Result), method.TypeParameters.Count);
                     EmitGenericParameters(handle, method.TypeParameters);
                     EmitRoutineNullableMetadata(method, retParam, paramHandles);
+                    RecordParameterHandles(method, retParam, paramHandles);
                     if (method.IsConst)
                         RecordConstAttribute(handle);
                 }
             }
         }
 
-        return BuildAssembly(program.EntryPoint is { } entryPoint ? methods[entryPoint] : default);
+        EmitClosureRoutines();
+        EmitDeclarationMetadata(program, modules);
+        return BuildAssembly(program.EntryPoint is { } entryPoint ? methods[entryPoint] : default, assemblyName, symbols);
     }
 
     private EntityHandle GetClrBaseHandle(Type clrParent, KernType? baseType) =>
@@ -231,7 +272,12 @@ public sealed class KernIlEmitter : IlEmitter
     {
         foreach (var tp in typeParameters)
         {
-            var attrs = GenericParameterAttributes.None;
+            var attrs = tp.Variance switch
+            {
+                Variance.Out => GenericParameterAttributes.Covariant,
+                Variance.In => GenericParameterAttributes.Contravariant,
+                _ => GenericParameterAttributes.None,
+            };
             if (tp.RequireClass)
                 attrs |= GenericParameterAttributes.ReferenceTypeConstraint;
             if (tp.RequireStruct)
@@ -266,11 +312,14 @@ public sealed class KernIlEmitter : IlEmitter
 
         var flags = new byte[type.ArrayDepth + 1];
         flags[0] = type.IsNullable ? (byte)2 : (byte)1;
+        var layers = type.GetArrayLayers();
         for (var i = 1; i < type.ArrayDepth; i++)
-            flags[i] = 1;
+            flags[i] = layers[type.ArrayDepth - i - 1].IsNullable ? (byte)2 : (byte)1;
         var leaf = type.LeafType;
         flags[type.ArrayDepth] = leaf.IsValueType ? (byte)0 : (leaf.IsNullable ? (byte)2 : (byte)1);
-        RecordNullableAttribute(target, flags);
+        var nested = flags.ToList();
+        CollectGenericNullabilityFlags(leaf, nested);
+        RecordNullableAttribute(target, nested.ToArray());
     }
 
     private static void CollectGenericNullabilityFlags(KernType type, List<byte> flags)
@@ -299,24 +348,43 @@ public sealed class KernIlEmitter : IlEmitter
             EmitNullableMetadata(paramHandles[i], routine.Parameters[i].Type);
             if (routine.Parameters[i].Type.IsConst)
                 RecordConstAttribute(paramHandles[i]);
+            if (routine.Parameters[i].ParameterModifier == ParameterModifier.In)
+                RecordIsReadOnly(paramHandles[i]);
         }
     }
 
     private void EmitRoutine(BoundRoutine routine)
     {
+        activeRoutine = routine;
+        symbols?.BeginRoutine(routine);
+        genericClosureContext = lambdaEnvironments.GetValueOrDefault(routine);
+        if (routine.PInvoke is { } import)
+        {
+            EmitNativeRoutine(routine, import);
+            return;
+        }
         var il = new InstructionEncoder(new BlobBuilder(), new ControlFlowBuilder());
         var locals = new List<SlotType>(routine.Locals.Count);
         foreach (var variable in routine.Locals)
             locals.Add(ToSlot(variable.Type));
 
+        if (routine.IsAutoAccessor)
+        {
+            EmitAutoAccessor(routine, il);
+            return;
+        }
+
         var parameters = GetParameters(routine);
 
-        var maxStack = 0;
+        var result = routine.Result.IsVoid ? (SlotType?)null : ToSlot(routine.Result);
+        var context = new StatementContext(locals, result);
+        statementSite = (context, null, 0);
+        var maxStack = InitClosureLocals(il, routine, locals);
         if (routine.IsConstructor)
         {
-            il.LoadArgument(0);
             if (routine.Owner is { IsStruct: true } valueType)
             {
+                il.LoadArgument(0);
                 il.OpCode(ILOpCode.Initobj);
                 if (valueType.TypeParameters.Count > 0)
                 {
@@ -329,11 +397,30 @@ public sealed class KernIlEmitter : IlEmitter
                 {
                     il.Token(types[valueType]);
                 }
-                maxStack = 1;
+                maxStack = Math.Max(maxStack, 1);
             }
             else
             {
-                maxStack = EmitArguments(il, routine.BaseArguments, locals, 1);
+                if (routine.BaseArguments.Any(HasProtectedExpression))
+                {
+                    var slots = new List<int>();
+                    foreach (var argument in routine.BaseArguments)
+                    {
+                        maxStack = Math.Max(maxStack, EmitExpression(il, argument, locals));
+                        var slot = AddTemporary(locals, argument.Type);
+                        il.StoreLocal(slot);
+                        slots.Add(slot);
+                    }
+                    il.LoadArgument(0);
+                    foreach (var slot in slots)
+                        il.LoadLocal(slot);
+                    maxStack = Math.Max(maxStack, slots.Count + 1);
+                }
+                else
+                {
+                    il.LoadArgument(0);
+                    maxStack = Math.Max(maxStack, EmitArguments(il, routine.BaseArguments, locals, 1));
+                }
                 var parent = routine.Owner!.BaseClass;
                 var targetBaseCtor = routine.BaseConstructor ?? parent?.Constructor;
                 EntityHandle baseCtor = targetBaseCtor is not null
@@ -345,8 +432,6 @@ public sealed class KernIlEmitter : IlEmitter
             }
         }
 
-        var result = routine.Result.IsVoid ? (SlotType?)null : ToSlot(routine.Result);
-        var context = new StatementContext(locals, result);
         maxStack = Math.Max(maxStack, EmitStatements(il, routine.Body, context, null, 0));
         if (context.ReturnLabel is { } returnLabel)
         {
@@ -364,11 +449,22 @@ public sealed class KernIlEmitter : IlEmitter
         {
             MemberVisibility.Protected => MethodAttributes.Family,
             MemberVisibility.Private => MethodAttributes.Private,
+            MemberVisibility.Internal => MethodAttributes.Assembly,
             _ => MethodAttributes.Public,
         };
-        if (routine.IsConstructor)
+        if (routine.IsConstructor || routine.IsTypeInitializer)
             attributes |= MethodAttributes.SpecialName | MethodAttributes.RTSpecialName;
-        attributes |= routine.Owner is null ? MethodAttributes.Static : MethodAttributes.HideBySig;
+        if (routine.IsOperator || accessorProperties.ContainsKey(routine))
+            attributes |= MethodAttributes.SpecialName;
+        if (routine.ExplicitInterface is not null)
+            attributes |= MethodAttributes.Private | MethodAttributes.Virtual | MethodAttributes.Final | MethodAttributes.NewSlot;
+        if (routine.Modifiers.HasFlag(DeclarationModifiers.Sealed))
+            attributes |= MethodAttributes.Final;
+        var isLambdaInstance = genericClosureContext is LambdaEnvironment;
+        attributes |= routine.IsStatic && !isLambdaInstance ? MethodAttributes.Static : MethodAttributes.HideBySig;
+        if (isLambdaInstance)
+            attributes = (attributes & ~MethodAttributes.MemberAccessMask) | MethodAttributes.Assembly;
+        var generics = isLambdaInstance ? [] : routine.TypeParameters;
         attributes |= routine.Dispatch switch
         {
             MethodDispatch.Virtual => MethodAttributes.Virtual | MethodAttributes.NewSlot,
@@ -379,10 +475,14 @@ public sealed class KernIlEmitter : IlEmitter
             _ => 0,
         };
 
-        var (methodHandle, retParam, paramHandles) = DefineMethod(routine.Name, il, maxStack, locals, attributes,
-            parameters, result, routine.TypeParameters.Count);
-        EmitGenericParameters(methodHandle, routine.TypeParameters);
+        var (methodHandle, retParam, paramHandles) = routine.IsAbstract
+            ? DefineAbstractMethod(routine.Name, attributes, parameters, result, generics.Count)
+            : DefineMethod(routine.Name, il, maxStack, locals, attributes, parameters, result, generics.Count);
+        EmitGenericParameters(methodHandle, generics);
         EmitRoutineNullableMetadata(routine, retParam, paramHandles);
+        RecordParameterHandles(routine, retParam, paramHandles);
+        if (!routine.IsAbstract)
+            symbols?.EndRoutine(methodHandle, GetLocalSignature(methodHandle));
         if (routine.IsConst)
         {
             RecordConstAttribute(methodHandle);
@@ -391,6 +491,7 @@ public sealed class KernIlEmitter : IlEmitter
         }
         if (routine.IsExtension)
             RecordExtensionAttribute(methodHandle);
+        genericClosureContext = null;
     }
 
     private EntityHandle GetBaseConstructorHandle(KernType? baseType, BoundRoutine ctor)
@@ -403,13 +504,52 @@ public sealed class KernIlEmitter : IlEmitter
         return methods[ctor];
     }
 
+    private static bool TryGetMetadataDefault(BoundExpression expression, out object? value)
+    {
+        value = expression switch
+        {
+            BoundInteger number => (number.Type.Enum?.Underlying ?? number.Type.Primitive) switch
+            {
+                PrimitiveTypeCode.Boolean => number.Value != 0,
+                PrimitiveTypeCode.Char => (char)number.Value,
+                PrimitiveTypeCode.SByte => (sbyte)number.Value,
+                PrimitiveTypeCode.Byte => (byte)number.Value,
+                PrimitiveTypeCode.Int16 => (short)number.Value,
+                PrimitiveTypeCode.UInt16 => (ushort)number.Value,
+                PrimitiveTypeCode.Int32 => (int)number.Value,
+                PrimitiveTypeCode.UInt32 => (uint)number.Value,
+                PrimitiveTypeCode.UInt64 => (ulong)number.Value,
+                _ => number.Value,
+            },
+            BoundReal real when real.Type.Primitive == PrimitiveTypeCode.Single => (float)real.Value,
+            BoundReal real => real.Value,
+            BoundString text => text.Value,
+            _ => null,
+        };
+        return value is not null || expression is BoundNull;
+    }
+
     private ParameterSlot[] GetParameters(BoundRoutine routine)
     {
         ParameterSlot[] parameters = routine.Parameters.Count == 0 ? [] : new ParameterSlot[routine.Parameters.Count];
         for (var i = 0; i < parameters.Length; i++)
         {
             var parameter = routine.Parameters[i];
-            parameters[i] = new ParameterSlot(parameter.Name, ToSlot(parameter.Type));
+            var attributes = parameter.ParameterModifier switch
+            {
+                ParameterModifier.In => ParameterAttributes.In,
+                ParameterModifier.Out => ParameterAttributes.Out,
+                _ => ParameterAttributes.None,
+            };
+            object? defaultValue = null;
+            if (parameter.DefaultValue is { } value)
+            {
+                attributes |= ParameterAttributes.Optional;
+                if (TryGetMetadataDefault(value, out defaultValue))
+                    attributes |= ParameterAttributes.HasDefault;
+            }
+            parameters[i] = new ParameterSlot(parameter.Name, ToSlot(parameter.Type), attributes, defaultValue,
+                parameter.ParameterModifier == ParameterModifier.Params);
         }
         return parameters;
     }
@@ -431,16 +571,26 @@ public sealed class KernIlEmitter : IlEmitter
         LoopLabels? loop, int protectedDepth)
     {
         var stack = 0;
+        if (lexicalFrames.TryGetValue(statements, out var frame))
+        {
+            AllocateFrame(il, frame);
+            stack = 1;
+        }
         List<(LabelHandle TryStart, BoundBlock Cleanup)>? deferred = null;
+        var startOffset = il.Offset;
         foreach (var statement in statements)
         {
             if (statement is BoundDefer registration)
+            {
+                symbols?.Mark(il.Offset, registration.Span);
+            }
+            if (statement is BoundDefer registrationMarker)
             {
                 // A preceding branch may target this offset, but only fallthrough may enter the try region.
                 il.OpCode(ILOpCode.Nop);
                 var start = il.DefineLabel();
                 il.MarkLabel(start);
-                (deferred ??= []).Add((start, registration.Body));
+                (deferred ??= []).Add((start, registrationMarker.Body));
                 protectedDepth++;
             }
             else
@@ -450,7 +600,10 @@ public sealed class KernIlEmitter : IlEmitter
         }
 
         if (deferred is null)
+        {
+            RecordLocalScope(statements, startOffset, il.Offset);
             return stack;
+        }
 
         var fallsThrough = FallsThrough(statements);
         for (var i = deferred.Count - 1; i >= 0; i--)
@@ -467,24 +620,45 @@ public sealed class KernIlEmitter : IlEmitter
             il.ControlFlowBuilder!.AddFinallyRegion(tryStart, handlerStart, handlerStart, end);
             protectedDepth--;
         }
+        RecordLocalScope(statements, startOffset, il.Offset);
         return stack;
     }
 
+    private void RecordLocalScope(IReadOnlyList<BoundStatement> statements, int start, int end)
+    {
+        if (symbols is null || end <= start)
+            return;
+        var variables = statements.OfType<BoundDeclaration>().Select(declaration => declaration.Variable)
+            .Where(variable => !variable.Name.StartsWith('<') && !capturedVariables.ContainsKey(variable)).ToArray();
+        if (variables.Length > 0)
+            symbols.Scope(start, end, variables);
+    }
+
     private int EmitStatement(InstructionEncoder il, BoundStatement statement, StatementContext context, LoopLabels? loop, int protectedDepth)
+    {
+        if (statement is not BoundBlock &&
+            statement is not BoundDeclaration { Variable.Name: ['<', ..] })
+            symbols?.Mark(il.Offset, statement.Span);
+        var saved = statementSite;
+        statementSite = (context, loop, protectedDepth);
+        try { return EmitStatementCore(il, statement, context, loop, protectedDepth); }
+        finally { statementSite = saved; }
+    }
+
+    private int EmitStatementCore(InstructionEncoder il, BoundStatement statement, StatementContext context, LoopLabels? loop, int protectedDepth)
     {
         var locals = context.Locals;
         switch (statement)
         {
             case BoundDeclaration declaration:
                 var initializerStack = EmitExpression(il, declaration.Value, locals);
-                il.StoreLocal(declaration.Variable.Ordinal);
-                return initializerStack;
+                StoreBoundVariable(il, declaration.Variable, locals);
+                return Math.Max(initializerStack, capturedVariables.ContainsKey(declaration.Variable) ? 2 : 0);
             case BoundAssignment { Target: BoundDeref deref } assignment:
             {
-                var refStack = EmitExpression(il, deref.Reference, locals);
-                var valStack = EmitExpression(il, assignment.Value, locals);
+                var stack = EmitOperands(il, [new Operand(deref.Reference), new Operand(assignment.Value)], locals);
                 EmitStoreIndirect(il, deref.Type);
-                return Math.Max(refStack, 1 + valStack);
+                return stack;
             }
             case BoundAssignment { Target: BoundVariablePlace variable } assignment:
                 if (variable.Variable.Type.IsByRef && assignment.Value.Type.IsByRef)
@@ -495,22 +669,23 @@ public sealed class KernIlEmitter : IlEmitter
                 }
                 if (variable.Variable.Type.IsByRef)
                 {
-                    LoadVariable(il, variable.Variable);
-                    var derefValStack = EmitExpression(il, assignment.Value, locals);
+                    var stack = EmitOperands(il, [new Operand(variable), new Operand(assignment.Value)], locals);
                     EmitStoreIndirect(il, variable.Variable.Type.WithoutByRef);
-                    return Math.Max(1, 1 + derefValStack);
+                    return stack;
                 }
                 var valueStack = EmitExpression(il, assignment.Value, locals);
-                il.StoreLocal(variable.Variable.Ordinal);
-                return valueStack;
+                StoreBoundVariable(il, variable.Variable, locals);
+                return Math.Max(valueStack, capturedVariables.ContainsKey(variable.Variable) ? 2 : 0);
+            case BoundAssignment { Target: BoundStaticFieldPlace field } assignment:
+                var staticStack = EmitExpression(il, assignment.Value, locals);
+                il.OpCode(ILOpCode.Stsfld);
+                il.Token(GetStaticFieldToken(field));
+                return staticStack;
             case BoundAssignment { Target: BoundFieldPlace field } assignment:
-                var receiverStack = IsValueTypeReceiver(field.Receiver.Type)
-                    ? EmitStructReceiver(il, field.Receiver, locals)
-                    : EmitExpression(il, field.Receiver, locals);
-                var fieldStack = EmitExpression(il, assignment.Value, locals);
+                var receiverStack = EmitCallInputs(il, field.Receiver, [assignment.Value], locals, IsValueTypeReceiver(field.Receiver.Type));
                 il.OpCode(ILOpCode.Stfld);
                 il.Token(GetKernFieldToken(field.Receiver.Type, field.Field));
-                return Math.Max(receiverStack, 1 + fieldStack);
+                return receiverStack;
             case BoundAssignment { Target: BoundClrFieldPlace clrField } assignment:
                 if (clrField.Receiver is null)
                 {
@@ -520,19 +695,27 @@ public sealed class KernIlEmitter : IlEmitter
                     return staticValStack;
                 }
                 var clrReceiverSlot = clrField.Receiver.Type.IsGenericInstance ? ToSlot(clrField.Receiver.Type) : (SlotType?)null;
-                var clrReceiverStack = IsValueTypeReceiver(clrField.Receiver.Type)
-                    ? EmitStructReceiver(il, clrField.Receiver, locals)
-                    : EmitExpression(il, clrField.Receiver, locals);
-                var clrFieldStack = EmitExpression(il, assignment.Value, locals);
+                var clrReceiverStack = EmitCallInputs(il, clrField.Receiver, [assignment.Value], locals, IsValueTypeReceiver(clrField.Receiver.Type));
                 il.OpCode(ILOpCode.Stfld);
                 il.Token(ReferenceField(clrField.Field, clrReceiverSlot));
-                return Math.Max(clrReceiverStack, 1 + clrFieldStack);
+                return clrReceiverStack;
             case BoundAssignment { Target: BoundIndex element } assignment:
-                var indexStack = EmitIndexInputs(il, element, locals);
-                var elementStack = EmitExpression(il, assignment.Value, locals);
+                var indexStack = EmitOperands(il, [new Operand(element.Receiver), new Operand(element.Index, OperandKind.ArrayInteger),
+                    new Operand(assignment.Value)], locals);
                 il.OpCode(ILOpCode.Stelem);
                 il.Token(GetTypeToken(element.Type));
-                return Math.Max(indexStack, 2 + elementStack);
+                return indexStack;
+            case BoundAssignment { Target: BoundMultiIndex element } assignment:
+                return EmitRectangularIndex(il, element, locals, value: assignment.Value);
+            case BoundThrow raised:
+                if (raised.Exception is not { } exception)
+                {
+                    il.OpCode(ILOpCode.Rethrow);
+                    return 0;
+                }
+                var exceptionStack = EmitExpression(il, exception, locals);
+                il.OpCode(ILOpCode.Throw);
+                return exceptionStack;
             case BoundExpressionStatement expression:
                 var expressionStack = EmitExpression(il, expression.Expression, locals);
                 if (!expression.Expression.Type.IsVoid)
@@ -676,6 +859,26 @@ public sealed class KernIlEmitter : IlEmitter
     {
         switch (expression)
         {
+            case BoundSequence sequence:
+            {
+                var stack = 0;
+                foreach (var declaration in sequence.Locals)
+                {
+                    stack = Math.Max(stack, EmitExpression(il, declaration.Value, locals));
+                    il.StoreLocal(declaration.Variable.Ordinal);
+                }
+                return Math.Max(stack, EmitExpression(il, sequence.Value, locals));
+            }
+            case BoundTypeTest test:
+                return EmitTypeTest(il, test, locals);
+            case BoundMatch match:
+                return EmitMatch(il, match, locals);
+            case BoundTry attempt:
+                return EmitTry(il, attempt, locals);
+            case BoundMultiIndex index:
+                return EmitRectangularIndex(il, index, locals);
+            case BoundNewRectangularArray rectangular:
+                return EmitRectangularCreation(il, rectangular, locals);
             case BoundRef refExpr:
                 return EmitAddress(il, refExpr.Place, locals);
             case BoundDeref deref:
@@ -687,10 +890,38 @@ public sealed class KernIlEmitter : IlEmitter
             case BoundVariablePlace variable:
                 LoadVariable(il, variable.Variable);
                 return 1;
+            case BoundStaticFieldPlace field:
+                il.OpCode(ILOpCode.Ldsfld);
+                il.Token(GetStaticFieldToken(field));
+                return 1;
             case BoundFieldPlace field:
                 return EmitField(il, field, locals);
             case BoundClrFieldPlace clrField:
                 return EmitClrField(il, clrField, locals);
+            case BoundArrayLiteral literal:
+            {
+                var stack = 1;
+                il.LoadConstantI4(literal.Elements.Count);
+                il.OpCode(ILOpCode.Newarr);
+                il.Token(GetTypeToken(literal.Type.ElementType));
+                var arraySlot = AddTemporary(locals, literal.Type);
+                il.StoreLocal(arraySlot);
+                for (var i = 0; i < literal.Elements.Count; i++)
+                {
+                    var value = literal.Elements[i];
+                    stack = Math.Max(stack, EmitExpression(il, value, locals));
+                    var elementSlot = AddTemporary(locals, value.Type);
+                    il.StoreLocal(elementSlot);
+                    il.LoadLocal(arraySlot);
+                    il.LoadConstantI4(i);
+                    il.LoadLocal(elementSlot);
+                    il.OpCode(ILOpCode.Stelem);
+                    il.Token(GetTypeToken(literal.Type.ElementType));
+                    stack = Math.Max(stack, 3);
+                }
+                il.LoadLocal(arraySlot);
+                return stack;
+            }
             case BoundNewArray array:
                 var lengthStack = EmitArrayInteger(il, array.Length, locals);
                 il.OpCode(ILOpCode.Newarr);
@@ -727,11 +958,31 @@ public sealed class KernIlEmitter : IlEmitter
                 }
                 return 1;
             case BoundInteger integer:
-                if (integer.Type.Primitive is PrimitiveTypeCode.Int64 or PrimitiveTypeCode.UInt64)
+                if ((integer.Type.Enum?.Underlying ?? integer.Type.Primitive) is PrimitiveTypeCode.Int64 or PrimitiveTypeCode.UInt64)
                     il.LoadConstantI8(integer.Value);
                 else
                     il.LoadConstantI4(unchecked((int)integer.Value));
                 return 1;
+            case BoundDecimal literal:
+            {
+                var bits = decimal.GetBits(literal.Value);
+                il.LoadConstantI4(bits[0]);
+                il.LoadConstantI4(bits[1]);
+                il.LoadConstantI4(bits[2]);
+                il.LoadConstantI4(bits[3] < 0 ? 1 : 0);
+                il.LoadConstantI4((bits[3] >> 16) & 0xFF);
+                var ctor = typeof(decimal).GetConstructor([typeof(int), typeof(int), typeof(int), typeof(bool), typeof(byte)])!;
+                il.OpCode(ILOpCode.Newobj);
+                il.Token(ReferenceConstructor(ctor));
+                return 5;
+            }
+            case BoundBitwiseNot inverted:
+            {
+                var stack = EmitExpression(il, inverted.Operand, locals);
+                il.OpCode(ILOpCode.Not);
+                EmitSubWordTruncate(il, inverted.Type.Primitive);
+                return stack;
+            }
             case BoundReal real:
                 if (real.Type.Primitive == PrimitiveTypeCode.Single)
                     il.LoadConstantR4((float)real.Value);
@@ -778,6 +1029,8 @@ public sealed class KernIlEmitter : IlEmitter
                 return Math.Max(1, clrCreationStack);
             case BoundCall call:
                 return EmitKernCall(il, call, locals);
+            case BoundLambda lambda:
+                return EmitCapturingLambda(il, lambda);
             case BoundDelegateCreate delCreate:
                 return EmitDelegateCreate(il, delCreate, locals);
             case BoundDelegateInvoke delInvoke:
@@ -810,27 +1063,42 @@ public sealed class KernIlEmitter : IlEmitter
                 }
                 LoadVariable(il, variable.Variable, address: true);
                 return 1;
+            case BoundStaticFieldPlace field:
+                il.OpCode(ILOpCode.Ldsflda);
+                il.Token(GetStaticFieldToken(field));
+                return 1;
             case BoundFieldPlace field:
                 return EmitField(il, field, locals, address: true);
             case BoundClrFieldPlace clrField:
                 return EmitClrField(il, clrField, locals, address: true);
             case BoundIndex element:
                 return EmitIndex(il, element, locals, ILOpCode.Ldelema);
+            case BoundMultiIndex multi:
+                return EmitRectangularIndex(il, multi, locals, address: true);
             default:
                 throw new InvalidOperationException("Cannot take address of expression.");
         }
     }
 
+    private EntityHandle GetStaticFieldToken(BoundStaticFieldPlace place) =>
+        place.DeclaringType.IsGenericInstance
+            ? ReferenceFieldOnTypeSpec(ToSlot(place.DeclaringType), place.Field.Name, ToSlot(place.Field.Type))
+            : fields[place.Field];
+
     private int EmitKernCall(InstructionEncoder il, BoundCall call, List<SlotType> locals)
     {
         var structCall = call.Method.Owner is { IsStruct: true } && !call.Method.IsExtension;
         var effectiveReceiver = call.Receiver;
-        var callStack = effectiveReceiver is { } receiver && structCall
-            ? Math.Max(EmitStructReceiver(il, receiver, locals), EmitArguments(il, call.Arguments, locals, 1))
-            : EmitCallInputs(il, effectiveReceiver, call.Arguments, locals);
+        var callStack = EmitCallInputs(il, effectiveReceiver, call.Arguments, locals, structCall);
 
         EntityHandle methodHandle;
-        if (effectiveReceiver is not null && !call.Method.IsExtension &&
+        if (call.StaticOwnerType is { IsGenericInstance: true } staticType)
+        {
+            var openResult = call.Method.Result.IsVoid ? (SlotType?)null : ToSlot(call.Method.Result);
+            methodHandle = ReferenceMemberOnTypeSpec(ToSlot(staticType), call.Method.Name, isInstance: false,
+                call.Method.TypeParameters.Count, GetParameters(call.Method), openResult);
+        }
+        else if (effectiveReceiver is not null && !call.Method.IsExtension &&
             (effectiveReceiver.Type.IsGenericInstance || (effectiveReceiver.Type.Interface is { TypeParameters.Count: > 0 })))
         {
             var openParams = GetParameters(call.Method);
@@ -879,7 +1147,13 @@ public sealed class KernIlEmitter : IlEmitter
         var isVirtual = false;
         if (create.Routine is { } routine)
         {
-            if (create.Receiver is not null && create.Receiver.Type.IsGenericInstance)
+            if (create.StaticOwnerType is { IsGenericInstance: true } staticOwner)
+            {
+                var openResult = routine.Result.IsVoid ? (SlotType?)null : ToSlot(routine.Result);
+                targetMethod = ReferenceMemberOnTypeSpec(ToSlot(staticOwner), routine.Name, isInstance: false,
+                    routine.TypeParameters.Count, GetParameters(routine), openResult);
+            }
+            else if (create.Receiver is not null && create.Receiver.Type.IsGenericInstance)
             {
                 var openParams = GetParameters(routine);
                 var openResult = routine.Result.IsVoid ? (SlotType?)null : ToSlot(routine.Result);
@@ -933,8 +1207,7 @@ public sealed class KernIlEmitter : IlEmitter
 
     private int EmitDelegateInvoke(InstructionEncoder il, BoundDelegateInvoke invoke, List<SlotType> locals)
     {
-        var stack = EmitExpression(il, invoke.Target, locals);
-        stack = Math.Max(stack, EmitArguments(il, invoke.Arguments, locals, 1));
+        var stack = EmitCallInputs(il, invoke.Target, invoke.Arguments, locals);
         var delType = invoke.Target.Type;
         var invokeMethod = delType.ClrType!.GetMethod("Invoke")!;
         var delSlot = delType.IsGenericInstance ? ToSlot(delType) : (SlotType?)null;
@@ -1065,8 +1338,8 @@ public sealed class KernIlEmitter : IlEmitter
     {
         if (type.Primitive != default)
             return type.Primitive;
-        if (type.Enum is not null)
-            return PrimitiveTypeCode.Int32;
+        if (type.Enum is { } declared)
+            return declared.Underlying;
         if (type.ClrType is { IsEnum: true } enumType)
             return enumType.GetEnumUnderlyingType().FullName switch
             {
@@ -1139,9 +1412,9 @@ public sealed class KernIlEmitter : IlEmitter
                 return EmitNullableEquality(il, binary.Left, binary.Right, op == BoundBinaryOperator.Equal, locals);
         }
 
-        var leftStack = EmitExpression(il, binary.Left, locals);
         if (op is BoundBinaryOperator.LogicalAnd or BoundBinaryOperator.LogicalOr)
         {
+            var leftStack = EmitExpression(il, binary.Left, locals);
             var end = il.DefineLabel();
             il.OpCode(ILOpCode.Dup);
             il.Branch(op == BoundBinaryOperator.LogicalAnd ? ILOpCode.Brfalse : ILOpCode.Brtrue, end);
@@ -1151,13 +1424,18 @@ public sealed class KernIlEmitter : IlEmitter
             return Math.Max(2, Math.Max(leftStack, shortCircuitStack));
         }
 
-        var rightStack = EmitExpression(il, binary.Right, locals);
+        var operandsStack = EmitOperands(il, [new Operand(binary.Left), new Operand(binary.Right)], locals);
         var operandType = binary.Left.Type;
         var floating = operandType.IsFloatingPoint;
         var unsigned = operandType.IsUnsignedInteger || IsUnsignedClrEnum(operandType);
 
         var opcode = op switch
         {
+            BoundBinaryOperator.BitwiseAnd => ILOpCode.And,
+            BoundBinaryOperator.BitwiseOr => ILOpCode.Or,
+            BoundBinaryOperator.BitwiseXor => ILOpCode.Xor,
+            BoundBinaryOperator.ShiftLeft => ILOpCode.Shl,
+            BoundBinaryOperator.ShiftRight => unsigned ? ILOpCode.Shr_un : ILOpCode.Shr,
             BoundBinaryOperator.Add => floating ? ILOpCode.Add : unsigned ? ILOpCode.Add_ovf_un : ILOpCode.Add_ovf,
             BoundBinaryOperator.Subtract => floating ? ILOpCode.Sub : unsigned ? ILOpCode.Sub_ovf_un : ILOpCode.Sub_ovf,
             BoundBinaryOperator.Multiply => floating ? ILOpCode.Mul : unsigned ? ILOpCode.Mul_ovf_un : ILOpCode.Mul_ovf,
@@ -1174,9 +1452,80 @@ public sealed class KernIlEmitter : IlEmitter
 
         if (op is BoundBinaryOperator.Add or BoundBinaryOperator.Subtract or BoundBinaryOperator.Multiply or BoundBinaryOperator.Divide or BoundBinaryOperator.Remainder)
             EmitSubWordCheck(il, operandType.Primitive);
+        if (op is BoundBinaryOperator.ShiftLeft)
+            EmitSubWordTruncate(il, operandType.Primitive);
         if (op is BoundBinaryOperator.NotEqual or BoundBinaryOperator.LessOrEqual or BoundBinaryOperator.GreaterOrEqual)
             EmitLogicalNot(il);
-        return Math.Max(leftStack, 1 + rightStack);
+        return operandsStack;
+    }
+
+    private static void EmitSubWordTruncate(InstructionEncoder il, PrimitiveTypeCode primitive)
+    {
+        switch (primitive)
+        {
+            case PrimitiveTypeCode.SByte: il.OpCode(ILOpCode.Conv_i1); break;
+            case PrimitiveTypeCode.Byte: il.OpCode(ILOpCode.Conv_u1); break;
+            case PrimitiveTypeCode.Int16: il.OpCode(ILOpCode.Conv_i2); break;
+            case PrimitiveTypeCode.UInt16: il.OpCode(ILOpCode.Conv_u2); break;
+        }
+    }
+
+    private int EmitTypeTest(InstructionEncoder il, BoundTypeTest test, List<SlotType> locals)
+    {
+        var stack = EmitExpression(il, test.Value, locals);
+        if (test.Value.Type.IsValueType || test.Value.Type.TypeParameter is not null)
+        {
+            il.OpCode(ILOpCode.Box);
+            il.Token(GetTypeToken(test.Value.Type));
+        }
+        il.OpCode(ILOpCode.Isinst);
+        il.Token(GetTypeToken(test.Target));
+        if (test.Variable is { } variable)
+        {
+            var skip = il.DefineLabel();
+            il.OpCode(ILOpCode.Dup);
+            il.Branch(ILOpCode.Brfalse, skip);
+            il.OpCode(ILOpCode.Dup);
+            if (test.Target.IsValueType || test.Target.TypeParameter is not null)
+            {
+                il.OpCode(ILOpCode.Unbox_any);
+                il.Token(GetTypeToken(test.Target));
+            }
+            StoreBoundVariable(il, variable, locals, introduce: true);
+            il.MarkLabel(skip);
+        }
+        il.OpCode(ILOpCode.Ldnull);
+        il.OpCode(ILOpCode.Cgt_un);
+        return Math.Max(stack, test.Variable is { } bound && capturedVariables.ContainsKey(bound) ? 3 : 2);
+    }
+
+    private int EmitMatch(InstructionEncoder il, BoundMatch match, List<SlotType> locals)
+    {
+        var stack = EmitExpression(il, match.Subject.Value, locals);
+        il.StoreLocal(match.Subject.Variable.Ordinal);
+        var end = il.DefineLabel();
+        foreach (var arm in match.Arms)
+        {
+            var next = il.DefineLabel();
+            stack = Math.Max(stack, EmitExpression(il, arm.Test, locals));
+            il.Branch(ILOpCode.Brfalse, next);
+            if (arm.Guard is { } guard)
+            {
+                stack = Math.Max(stack, EmitExpression(il, guard, locals));
+                il.Branch(ILOpCode.Brfalse, next);
+            }
+            stack = Math.Max(stack, EmitExpression(il, arm.Value, locals));
+            if (match.Type.IsVoid && !arm.Value.Type.IsVoid)
+                il.OpCode(ILOpCode.Pop);
+            il.Branch(ILOpCode.Br, end);
+            il.MarkLabel(next);
+        }
+        LoadString(il, "No matching enum value.");
+        il.OpCode(ILOpCode.Newobj);
+        il.Token(ReferenceConstructor(typeof(InvalidOperationException).GetConstructor([typeof(string)])!));
+        il.OpCode(ILOpCode.Throw);
+        il.MarkLabel(end);
+        return Math.Max(stack, 1);
     }
 
     private int EmitNullableNullCheck(InstructionEncoder il, BoundExpression value, bool isEqualNull, List<SlotType> locals)
@@ -1252,7 +1601,7 @@ public sealed class KernIlEmitter : IlEmitter
     }
 
     private int EmitIndexInputs(InstructionEncoder il, BoundIndex element, List<SlotType> locals) =>
-        Math.Max(EmitExpression(il, element.Receiver, locals), 1 + EmitArrayInteger(il, element.Index, locals));
+        EmitOperands(il, [new Operand(element.Receiver), new Operand(element.Index, OperandKind.ArrayInteger)], locals);
 
     private int EmitIndex(InstructionEncoder il, BoundIndex element, List<SlotType> locals, ILOpCode opcode)
     {
@@ -1289,6 +1638,8 @@ public sealed class KernIlEmitter : IlEmitter
                     return EmitClrField(il, clrField, locals, address: true);
                 case BoundIndex element:
                     return EmitIndex(il, element, locals, ILOpCode.Ldelema);
+                case BoundMultiIndex multi:
+                    return EmitRectangularIndex(il, multi, locals, address: true);
             }
         }
 
@@ -1435,11 +1786,10 @@ public sealed class KernIlEmitter : IlEmitter
     private int EmitCallInputs(InstructionEncoder il, BoundExpression? receiver, IReadOnlyList<BoundExpression> arguments,
         List<SlotType> locals, bool byAddress = false)
     {
-        if (receiver is null)
-            return EmitArguments(il, arguments, locals, 0);
-
-        int stack = byAddress ? EmitStructReceiver(il, receiver, locals) : EmitExpression(il, receiver, locals);
-        return Math.Max(stack, EmitArguments(il, arguments, locals, 1));
+        var inputs = arguments.Select(argument => new Operand(argument));
+        if (receiver is not null)
+            inputs = inputs.Prepend(new Operand(receiver, byAddress ? OperandKind.Address : OperandKind.Value));
+        return EmitOperands(il, inputs, locals);
     }
 
     private void SpillAddress(InstructionEncoder il, KernType type, List<SlotType> locals)
@@ -1452,20 +1802,29 @@ public sealed class KernIlEmitter : IlEmitter
 
     private int EmitArguments(InstructionEncoder il, IReadOnlyList<BoundExpression> arguments, List<SlotType> locals, int stackBase)
     {
+        if (stackBase == 0)
+            return EmitOperands(il, arguments.Select(argument => new Operand(argument)), locals);
         var stack = stackBase;
         for (var i = 0; i < arguments.Count; i++)
             stack = Math.Max(stack, stackBase + i + EmitExpression(il, arguments[i], locals));
         return stack;
     }
 
-    private static void LoadVariable(InstructionEncoder il, BoundVariable variable, bool address = false)
+    private void LoadVariable(InstructionEncoder il, BoundVariable variable, bool address = false)
     {
-        if (variable.IsParameter)
+        if (capturedVariables.TryGetValue(variable, out var frame))
         {
+            LoadCaptureFrame(il, frame);
+            il.OpCode(address ? ILOpCode.Ldflda : ILOpCode.Ldfld);
+            il.Token(CaptureField(frame, variable));
+        }
+        else if (variable.IsParameter)
+        {
+            var index = variable.Ordinal + (lambdaEnvironments.ContainsKey(activeRoutine!) ? 1 : 0);
             if (address)
-                il.LoadArgumentAddress(variable.Ordinal);
+                il.LoadArgumentAddress(index);
             else
-                il.LoadArgument(variable.Ordinal);
+                il.LoadArgument(index);
         }
         else if (address)
             il.LoadLocalAddress(variable.Ordinal);
@@ -1477,6 +1836,8 @@ public sealed class KernIlEmitter : IlEmitter
 
     private SlotType ToSlot(KernType type)
     {
+        var ranks = type.HasExtendedArrayShape && type.GetArrayLayers().Any(layer => layer.Rank > 1)
+            ? type.GetArrayLayers().Select(layer => layer.Rank).ToArray() : null;
         var isByRef = type.IsByRef;
         var leaf = type.LeafType;
         var isNullableValue = type.ArrayDepth == 0 ? type.IsNullableValueType : leaf.IsNullableValueType;
@@ -1490,17 +1851,20 @@ public sealed class KernIlEmitter : IlEmitter
         }
 
         if (leaf.TypeParameter is { } tp)
+        {
+            var closureIndex = genericClosureContext is { } closure ? Array.IndexOf(closure.Generics, tp) : -1;
             return new SlotType(default, default, tp.RequireStruct, type.ArrayDepth, isNullableValue, isByRef,
-                TypeParameterIndex: tp.IsMethodParameter ? null : tp.Position,
-                MethodParameterIndex: tp.IsMethodParameter ? tp.Position : null);
+                TypeParameterIndex: closureIndex >= 0 ? closureIndex : tp.IsMethodParameter ? null : tp.Position,
+                MethodParameterIndex: closureIndex < 0 && tp.IsMethodParameter ? tp.Position : null, ArrayRanks: ranks);
+        }
         if (leaf.Aggregate is { } aggregate)
-            return new SlotType(default, types[aggregate], aggregate.IsStruct, type.ArrayDepth, isNullableValue, isByRef, GenericArguments: genArgs);
+            return new SlotType(default, types[aggregate], aggregate.IsStruct, type.ArrayDepth, isNullableValue, isByRef, GenericArguments: genArgs, ArrayRanks: ranks);
         if (leaf.Enum is { } enumType)
-            return new SlotType(default, enumTypes[enumType], IsValueType: true, type.ArrayDepth, isNullableValue, isByRef);
+            return new SlotType(default, enumTypes[enumType], IsValueType: true, type.ArrayDepth, isNullableValue, isByRef, ArrayRanks: ranks);
         if (leaf.Interface is { } contract)
-            return new SlotType(default, interfaceTypes[contract], IsValueType: false, type.ArrayDepth, IsNullableValueType: false, isByRef, GenericArguments: genArgs);
+            return new SlotType(default, interfaceTypes[contract], IsValueType: false, type.ArrayDepth, IsNullableValueType: false, isByRef, GenericArguments: genArgs, ArrayRanks: ranks);
         if (leaf.ClrType is { } clrType)
-            return new SlotType(default, ReferenceType(clrType), clrType.IsValueType, type.ArrayDepth, isNullableValue, isByRef, GenericArguments: genArgs);
-        return new SlotType(leaf.Primitive, default, IsValueType: leaf.IsValueType, type.ArrayDepth, isNullableValue, isByRef);
+            return new SlotType(default, ReferenceType(clrType), clrType.IsValueType, type.ArrayDepth, isNullableValue, isByRef, GenericArguments: genArgs, ArrayRanks: ranks);
+        return new SlotType(leaf.Primitive, default, IsValueType: leaf.IsValueType, type.ArrayDepth, isNullableValue, isByRef, ArrayRanks: ranks);
     }
 }

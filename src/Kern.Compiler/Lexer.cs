@@ -24,6 +24,8 @@ public enum TokenKind
     Dot,
     Question,
     Arrow,
+    FatArrow,
+    At,
     Operator,
     Comment,
     BadToken,

@@ -1,5 +1,5 @@
 class Child: Counter {
-    init(start: Int32): base(start) {}
+    internal Child(start: Int32): base(start) {}
 
     public fn adjust(amount: Int32): Int32 {
         self.bump(amount)
@@ -14,7 +14,7 @@ class Child: Counter {
 class Counter {
     current: Int32
 
-    init(start: Int32) {
+    internal Counter(start: Int32) {
         self.current = start
     }
 

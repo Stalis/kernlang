@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using System.Reflection;
 using System.Reflection.Metadata;
 using System.Reflection.Metadata.Ecma335;
@@ -11,7 +12,7 @@ public abstract class IlEmitter
     private static readonly Assembly collectionsContract = Assembly.Load("System.Collections");
     private const string CorePublicKeyTokenHex = "B03F5F7F11D50A3A";
 
-    private readonly MetadataBuilder metadata = new();
+    protected readonly MetadataBuilder metadata = new();
     private readonly Dictionary<AssemblyKey, AssemblyReferenceHandle> assemblyReferences = new();
     private readonly Dictionary<TypeKey, TypeReferenceHandle> typeReferences = new();
     private readonly Dictionary<SlotType, TypeSpecificationHandle> typeSpecifications = new();
@@ -45,6 +46,10 @@ public abstract class IlEmitter
     private readonly List<EntityHandle> pendingIsReadOnly = [];
     private readonly List<EntityHandle> pendingConstAttributes = [];
     private readonly List<EntityHandle> pendingExtensionAttributes = [];
+    private readonly List<(EntityHandle Parent, EntityHandle Constructor, BlobHandle Value)> pendingCustomAttributes = [];
+
+    protected void RecordCustomAttribute(EntityHandle parent, EntityHandle ctor, BlobBuilder blob) =>
+        pendingCustomAttributes.Add((parent, ctor, metadata.GetOrAddBlob(blob)));
     private readonly List<(EntityHandle Owner, int Index, string Name, GenericParameterAttributes Attributes, SlotType[] Constraints)> pendingGenericParams = [];
 
     private readonly record struct AssemblyKey(string Name, Version? Version, string? Culture, string? PublicKeyToken);
@@ -55,10 +60,10 @@ public abstract class IlEmitter
     {
     }
 
-    protected IlEmitter(string assemblyName, bool library, bool customDefaultModule, Version? assemblyVersion = null)
+    protected IlEmitter(string assemblyName, bool library, bool customDefaultModule, Version? assemblyVersion = null, Guid? moduleVersionId = null)
     {
         bodyEncoder = new MethodBodyStreamEncoder(bodies);
-        metadata.AddModule(0, metadata.GetOrAddString(assemblyName + ".dll"), metadata.GetOrAddGuid(Guid.NewGuid()), default, default);
+        metadata.AddModule(0, metadata.GetOrAddString(assemblyName + ".dll"), metadata.GetOrAddGuid(moduleVersionId ?? Guid.Empty), default, default);
         metadata.AddAssembly(metadata.GetOrAddString(assemblyName), assemblyVersion ?? new Version(1, 0, 0, 0), default, default, 0, AssemblyHashAlgorithm.None);
 
         var firstField = MetadataTokens.FieldDefinitionHandle(1);
@@ -85,20 +90,29 @@ public abstract class IlEmitter
     }
 
     protected TypeDefinitionHandle DefineAggregate(string name, MethodDefinitionHandle firstMethod, FieldDefinitionHandle firstField,
-        EntityHandle baseType, bool isStruct, string? @namespace = null)
+        EntityHandle baseType, bool isStruct, bool isPublic, string? @namespace = null, DeclarationModifiers modifiers = DeclarationModifiers.None)
     {
         var ns = string.IsNullOrEmpty(@namespace) ? default : metadata.GetOrAddString(@namespace);
         var extends = baseType.IsNil ? ReferenceType(isStruct ? typeof(ValueType) : typeof(object)) : baseType;
-        return metadata.AddTypeDefinition(
-            isStruct ? TypeAttributes.Public | TypeAttributes.Sealed | TypeAttributes.SequentialLayout : TypeAttributes.Public,
+        var attributes = TypeVisibility(isPublic);
+        if (isStruct)
+            attributes |= TypeAttributes.Sealed | TypeAttributes.SequentialLayout;
+        if (modifiers.HasFlag(DeclarationModifiers.Abstract))
+            attributes |= TypeAttributes.Abstract;
+        if (modifiers.HasFlag(DeclarationModifiers.Sealed))
+            attributes |= TypeAttributes.Sealed;
+        return metadata.AddTypeDefinition(attributes,
             ns, metadata.GetOrAddString(name), extends, firstField, firstMethod);
     }
 
+    private static TypeAttributes TypeVisibility(bool isPublic) =>
+        isPublic ? TypeAttributes.Public : TypeAttributes.NotPublic;
+
     protected TypeDefinitionHandle DefineInterface(string name, MethodDefinitionHandle firstMethod, FieldDefinitionHandle firstField,
-        string? @namespace = null)
+        bool isPublic, string? @namespace = null)
     {
         var ns = string.IsNullOrEmpty(@namespace) ? default : metadata.GetOrAddString(@namespace);
-        return metadata.AddTypeDefinition(TypeAttributes.Public | TypeAttributes.Interface | TypeAttributes.Abstract,
+        return metadata.AddTypeDefinition(TypeVisibility(isPublic) | TypeAttributes.Interface | TypeAttributes.Abstract,
             ns, metadata.GetOrAddString(name), default, firstField, firstMethod);
     }
 
@@ -106,19 +120,31 @@ public abstract class IlEmitter
         metadata.AddInterfaceImplementation(type, contract);
 
     protected void DefineEnum(string name, TypeDefinitionHandle definition, MethodDefinitionHandle firstMethod,
-        FieldDefinitionHandle firstField, IReadOnlyDictionary<string, int> members, string? @namespace = null)
+        FieldDefinitionHandle firstField, IReadOnlyDictionary<string, long> members, PrimitiveTypeCode underlying, bool isPublic, string? @namespace = null)
     {
         var ns = string.IsNullOrEmpty(@namespace) ? default : metadata.GetOrAddString(@namespace);
-        metadata.AddTypeDefinition(TypeAttributes.Public | TypeAttributes.Sealed, ns, metadata.GetOrAddString(name),
+        metadata.AddTypeDefinition(TypeVisibility(isPublic) | TypeAttributes.Sealed, ns, metadata.GetOrAddString(name),
             ReferenceType(typeof(Enum)), firstField, firstMethod);
-        DefineField("value__", new SlotType(PrimitiveTypeCode.Int32, default),
+        DefineField("value__", new SlotType(underlying, default),
             FieldAttributes.Public | FieldAttributes.SpecialName | FieldAttributes.RTSpecialName);
         var enumSlot = new SlotType(default, definition, IsValueType: true);
         foreach (var (member, value) in members)
         {
             var field = DefineField(member, enumSlot,
                 FieldAttributes.Public | FieldAttributes.Static | FieldAttributes.Literal | FieldAttributes.HasDefault);
-            metadata.AddConstant(field, value);
+            object constant = underlying switch
+            {
+                PrimitiveTypeCode.SByte => unchecked((sbyte)value),
+                PrimitiveTypeCode.Byte => unchecked((byte)value),
+                PrimitiveTypeCode.Int16 => unchecked((short)value),
+                PrimitiveTypeCode.UInt16 => unchecked((ushort)value),
+                PrimitiveTypeCode.Int32 => unchecked((int)value),
+                PrimitiveTypeCode.UInt32 => unchecked((uint)value),
+                PrimitiveTypeCode.Int64 => value,
+                PrimitiveTypeCode.UInt64 => unchecked((ulong)value),
+                _ => throw new InvalidOperationException("Invalid enum underlying type."),
+            };
+            metadata.AddConstant(field, constant);
         }
     }
 
@@ -354,7 +380,8 @@ public abstract class IlEmitter
         var args = s.GenericArguments is { Length: > 0 } ga
             ? "<" + string.Join(",", ga.Select(FormatSlotKey)) + ">"
             : "";
-        return $"{(int)s.Primitive}:{MetadataTokens.GetToken(s.Handle):X8}:{s.IsValueType}:{s.ArrayDepth}:{s.IsNullableValueType}:{s.IsByRef}:{s.TypeParameterIndex}:{s.MethodParameterIndex}{args}";
+        var ranks = s.ArrayRanks is null ? "" : "[" + string.Join(",", s.ArrayRanks) + "]";
+        return $"{(int)s.Primitive}:{MetadataTokens.GetToken(s.Handle):X8}:{s.IsValueType}:{s.ArrayDepth}{ranks}:{s.IsNullableValueType}:{s.IsByRef}:{s.TypeParameterIndex}:{s.MethodParameterIndex}{args}";
     }
 
     protected MethodSpecificationHandle ReferenceMethodSpecification(EntityHandle method, ReadOnlySpan<SlotType> typeArguments)
@@ -477,14 +504,16 @@ public abstract class IlEmitter
         bool IsByRef = false,
         int? TypeParameterIndex = null,
         int? MethodParameterIndex = null,
-        SlotType[]? GenericArguments = null)
+        SlotType[]? GenericArguments = null,
+        int[]? ArrayRanks = null)
     {
         public bool Equals(SlotType other)
         {
             if (Primitive != other.Primitive || Handle != other.Handle || IsValueType != other.IsValueType ||
                 ArrayDepth != other.ArrayDepth || IsNullableValueType != other.IsNullableValueType ||
                 IsByRef != other.IsByRef || TypeParameterIndex != other.TypeParameterIndex ||
-                MethodParameterIndex != other.MethodParameterIndex)
+                MethodParameterIndex != other.MethodParameterIndex ||
+                !(ArrayRanks ?? []).SequenceEqual(other.ArrayRanks ?? []))
                 return false;
             var a = GenericArguments?.Length ?? 0;
             var b = other.GenericArguments?.Length ?? 0;
@@ -505,6 +534,9 @@ public abstract class IlEmitter
             hash.Add(IsByRef);
             hash.Add(TypeParameterIndex);
             hash.Add(MethodParameterIndex);
+            if (ArrayRanks is not null)
+                foreach (var rank in ArrayRanks)
+                    hash.Add(rank);
             if (GenericArguments is not null)
                 foreach (var arg in GenericArguments)
                     hash.Add(arg);
@@ -512,7 +544,8 @@ public abstract class IlEmitter
         }
     }
 
-    protected readonly record struct ParameterSlot(string Name, SlotType Type);
+    protected readonly record struct ParameterSlot(string Name, SlotType Type,
+        ParameterAttributes Attributes = ParameterAttributes.None, object? DefaultValue = null, bool IsParams = false);
 
     protected TypeSpecificationHandle ReferenceTypeSpecification(SlotType type)
     {
@@ -575,8 +608,35 @@ public abstract class IlEmitter
         }
 
         var bodyOffset = bodyEncoder.AddMethodBody(il, maxStack: maxStack, localVariablesSignature: localSignature);
-        return AddMethod(name, attributes, parameters, result, bodyOffset, genericParamCount);
+        var handles = AddMethod(name, attributes, parameters, result, bodyOffset, genericParamCount);
+        if (!localSignature.IsNil)
+            localSignatures.Add(handles.Method, localSignature);
+        return handles;
     }
+
+    private readonly Dictionary<MethodDefinitionHandle, StandaloneSignatureHandle> localSignatures = new();
+    protected StandaloneSignatureHandle GetLocalSignature(MethodDefinitionHandle method) => localSignatures.GetValueOrDefault(method);
+
+    protected (MethodDefinitionHandle Method, ParameterHandle ReturnParameter, ParameterHandle[] Parameters) DefineImportedMethod(
+        string name, MethodAttributes attributes, IReadOnlyList<ParameterSlot> parameters, SlotType? result,
+        string library, string entryPoint, MethodImportAttributes import, bool preserveSig)
+    {
+        var handles = AddMethod(name, attributes | MethodAttributes.PinvokeImpl, parameters, result, -1, 0,
+            preserveSig ? MethodImplAttributes.PreserveSig : MethodImplAttributes.IL);
+        if (!nativeModules.TryGetValue(library, out var module))
+        {
+            module = metadata.AddModuleReference(metadata.GetOrAddString(library));
+            nativeModules.Add(library, module);
+        }
+        metadata.AddMethodImport(handles.Method, import, metadata.GetOrAddString(entryPoint), module);
+        return handles;
+    }
+
+    private readonly Dictionary<string, ModuleReferenceHandle> nativeModules = new(StringComparer.Ordinal);
+
+    protected (MethodDefinitionHandle Method, ParameterHandle ReturnParameter, ParameterHandle[] Parameters) DefineAbstractMethod(
+        string name, MethodAttributes attributes, IReadOnlyList<ParameterSlot> parameters, SlotType? result, int genericParamCount) =>
+        AddMethod(name, attributes | MethodAttributes.Abstract | MethodAttributes.Virtual, parameters, result, -1, genericParamCount);
 
     protected (MethodDefinitionHandle Method, ParameterHandle ReturnParameter, ParameterHandle[] Parameters) DefineInterfaceMethod(
         string name, IReadOnlyList<ParameterSlot> parameters, SlotType? result, int genericParamCount = 0) =>
@@ -584,16 +644,30 @@ public abstract class IlEmitter
             MethodAttributes.NewSlot | MethodAttributes.HideBySig, parameters, result, bodyOffset: -1, genericParamCount);
 
     private (MethodDefinitionHandle Method, ParameterHandle ReturnParameter, ParameterHandle[] Parameters) AddMethod(
-        string name, MethodAttributes attributes, IReadOnlyList<ParameterSlot> parameters, SlotType? result, int bodyOffset, int genericParamCount)
+        string name, MethodAttributes attributes, IReadOnlyList<ParameterSlot> parameters, SlotType? result, int bodyOffset, int genericParamCount,
+        MethodImplAttributes implementation = MethodImplAttributes.IL)
     {
         var firstParameter = MetadataTokens.ParameterHandle(metadata.GetRowCount(TableIndex.Param) + 1);
         var returnParameter = metadata.AddParameter(ParameterAttributes.None, default, 0);
         var paramHandles = parameters.Count == 0 ? [] : new ParameterHandle[parameters.Count];
         for (var i = 0; i < parameters.Count; i++)
-            paramHandles[i] = metadata.AddParameter(ParameterAttributes.None, metadata.GetOrAddString(parameters[i].Name), i + 1);
+        {
+            var parameter = parameters[i];
+            paramHandles[i] = metadata.AddParameter(parameter.Attributes, metadata.GetOrAddString(parameter.Name), i + 1);
+            if (parameter.Attributes.HasFlag(ParameterAttributes.HasDefault))
+                metadata.AddConstant(paramHandles[i], parameter.DefaultValue);
+            if (parameter.IsParams)
+            {
+                var ctor = typeof(ParamArrayAttribute).GetConstructor(Type.EmptyTypes)!;
+                var blob = new BlobBuilder();
+                blob.WriteUInt16(1);
+                blob.WriteUInt16(0);
+                RecordCustomAttribute(paramHandles[i], ReferenceConstructor(ctor), blob);
+            }
+        }
 
         var instance = (attributes & MethodAttributes.Static) == 0;
-        var methodHandle = metadata.AddMethodDefinition(attributes, MethodImplAttributes.IL, metadata.GetOrAddString(name),
+        var methodHandle = metadata.AddMethodDefinition(attributes, implementation, metadata.GetOrAddString(name),
             DefinedMethodSignature(parameters, result, instance, genericParamCount), bodyOffset, firstParameter);
         return (methodHandle, returnParameter, paramHandles);
     }
@@ -606,8 +680,16 @@ public abstract class IlEmitter
             sig.WriteByte((byte)SignatureTypeCode.ByReference);
             type = type with { IsByRef = false };
         }
-        for (var i = 0; i < type.ArrayDepth; i++)
-            encoder = encoder.SZArray();
+        var shapes = new Stack<(ArrayShapeEncoder Encoder, int Rank)>();
+        for (var i = type.ArrayDepth - 1; i >= 0; i--)
+            encoder = BeginArrayLayer(encoder, type.ArrayRanks?[i] ?? 1, shapes);
+        EncodeSlotElement(encoder, type);
+        foreach (var (shape, rank) in shapes)
+            shape.Shape(rank, [], []);
+    }
+
+    private void EncodeSlotElement(SignatureTypeEncoder encoder, SlotType type)
+    {
         if (type.TypeParameterIndex is { } tpIdx)
         {
             encoder.GenericTypeParameter(tpIdx);
@@ -621,7 +703,7 @@ public abstract class IlEmitter
         if (type.IsNullableValueType)
         {
             var args = encoder.GenericInstantiation(ReferenceNullableDefinition(), 1, isValueType: true);
-            EncodeSlot(args.AddArgument(), type with { ArrayDepth = 0, IsNullableValueType = false, IsByRef = false });
+            EncodeSlot(args.AddArgument(), type with { ArrayDepth = 0, ArrayRanks = null, IsNullableValueType = false, IsByRef = false });
             return;
         }
         if (type.GenericArguments is { Length: > 0 } genericArgs)
@@ -632,6 +714,26 @@ public abstract class IlEmitter
             return;
         }
         EncodeLeaf(encoder, type);
+    }
+
+    private static SignatureTypeEncoder BeginArrayLayer(SignatureTypeEncoder encoder, int rank,
+        Stack<(ArrayShapeEncoder Encoder, int Rank)> shapes, bool vector = true)
+    {
+        if (rank == 1 && vector)
+            return encoder.SZArray();
+        encoder.Array(out var element, out var shape);
+        shapes.Push((shape, rank));
+        return element;
+    }
+
+    protected PropertyDefinitionHandle DefineProperty(string name, bool instance, IReadOnlyList<ParameterSlot> parameters, SlotType result)
+    {
+        var blob = new BlobBuilder();
+        new BlobEncoder(blob).PropertySignature(instance).Parameters(parameters.Count, out var returns, out var args);
+        EncodeSlot(returns.Type(), result);
+        foreach (var parameter in parameters)
+            EncodeSlot(args.AddParameter().Type(), parameter.Type);
+        return metadata.AddProperty(PropertyAttributes.None, metadata.GetOrAddString(name), metadata.GetOrAddBlob(blob));
     }
 
     private static void EncodeLeaf(SignatureTypeEncoder encoder, SlotType type)
@@ -651,12 +753,19 @@ public abstract class IlEmitter
             return;
         }
 
+        var shapes = new Stack<(ArrayShapeEncoder Encoder, int Rank)>();
         while (type.IsArray && type.GetElementType() is { } element)
         {
-            encoder = encoder.SZArray();
+            encoder = BeginArrayLayer(encoder, type.GetArrayRank(), shapes, type.IsSZArray);
             type = element;
         }
+        EncodeClrElement(encoder, type);
+        foreach (var (shape, rank) in shapes)
+            shape.Shape(rank, [], []);
+    }
 
+    private void EncodeClrElement(SignatureTypeEncoder encoder, Type type)
+    {
         if (type.IsGenericParameter)
         {
             if (type.IsGenericMethodParameter)
@@ -760,7 +869,7 @@ public abstract class IlEmitter
         var hasReadOnly = pendingIsReadOnly.Count > 0;
         var hasConst = pendingConstAttributes.Count > 0;
         var hasExtension = pendingExtensionAttributes.Count > 0;
-        if (!hasNullable && !hasByRefLike && !hasReadOnly && !hasConst && !hasExtension)
+        if (!hasNullable && !hasByRefLike && !hasReadOnly && !hasConst && !hasExtension && pendingCustomAttributes.Count == 0)
             return;
 
         if (hasNullable && !nullableAttributesEmitted)
@@ -790,9 +899,12 @@ public abstract class IlEmitter
         }
 
         var emptyBlob = metadata.GetOrAddBlob(new byte[] { 1, 0, 0, 0 });
-        var entries = new List<(int SortKey, EntityHandle Parent, MethodDefinitionHandle Ctor, BlobHandle Blob)>(
+        var entries = new List<(int SortKey, EntityHandle Parent, EntityHandle Ctor, BlobHandle Blob)>(
             pendingNullableAttributes.Count + pendingNullableContextAttributes.Count +
             pendingIsByRefLike.Count + pendingIsReadOnly.Count + pendingConstAttributes.Count + pendingExtensionAttributes.Count);
+
+        foreach (var (parent, ctor, value) in pendingCustomAttributes)
+            entries.Add((CodedIndex.HasCustomAttribute(parent), parent, ctor, value));
 
         foreach (var (parent, flags) in pendingNullableAttributes)
         {
@@ -937,15 +1049,27 @@ public abstract class IlEmitter
             [new ParameterSlot("flag", byteSlot)], null).Method;
     }
 
-    protected BlobBuilder BuildAssembly(MethodDefinitionHandle entryPoint)
+    protected BlobBuilder BuildAssembly(MethodDefinitionHandle entryPoint, string? assemblyName = null, PortableSymbols? symbols = null)
     {
         FinalizeGenericParameters();
         FinalizeCustomAttributes();
         var image = new BlobBuilder();
         var header = entryPoint.IsNil ? PEHeaderBuilder.CreateLibraryHeader() : PEHeaderBuilder.CreateExecutableHeader();
-        new ManagedPEBuilder(header, new MetadataRootBuilder(metadata), bodies,
-            entryPoint: entryPoint).Serialize(image);
+        var debugDirectory = new DebugDirectoryBuilder();
+        debugDirectory.AddReproducibleEntry();
+        if (symbols is not null)
+            symbols.Build(metadata.GetRowCounts(), entryPoint, assemblyName!, debugDirectory);
+        new ManagedPEBuilder(header, new MetadataRootBuilder(metadata), bodies, debugDirectoryBuilder: debugDirectory,
+            entryPoint: entryPoint, deterministicIdProvider: DeterministicContentId).Serialize(image);
         return image;
+    }
+
+    internal static BlobContentId DeterministicContentId(IEnumerable<Blob> blobs)
+    {
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        foreach (var blob in blobs)
+            hash.AppendData(blob.GetBytes().AsSpan());
+        return BlobContentId.FromHash(hash.GetHashAndReset());
     }
 
     private BlobHandle ParameterlessConstructorSignature()

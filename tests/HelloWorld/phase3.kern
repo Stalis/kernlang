@@ -1,0 +1,27 @@
+import System
+interface Contract { fn make(): i32 }
+@Obsolete("test") public class C : Contract {
+    public property: i32 { get; private set; }
+    fn Contract.make(): i32 { return 1 }
+    public fn setup() { self.property = 42 }
+}
+fn second(x:i64,y:i64):i64 { return x + y }
+fn main() {
+    var c = new C()
+    c.setup()
+    print(c.property)
+    var contract: Contract = c
+    print(contract.make())
+    var grid = new i32[2,3]
+    grid[1,2] = 42
+    grid[1,2] += 1
+    print(grid[1,2])
+    var n = 1
+    var inc = fn() => n + 1
+    n = 9
+    print(inc())
+    var a = second(3, try { 4 } finally { print("cleanup") })
+    print(a)
+    var b = try { throw new FormatException() } catch e: FormatException when true { 8 }
+    print(b)
+}

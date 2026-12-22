@@ -5,7 +5,7 @@ using System.Text;
 
 namespace Kern.Compiler;
 
-public sealed class KernBinder
+public sealed partial class KernBinder
 {
     private readonly Dictionary<string, ModuleScope> modules = new(StringComparer.Ordinal);
     private readonly Dictionary<BoundAggregate, AggregateScope> aggregateScopes = new();
@@ -71,7 +71,12 @@ public sealed class KernBinder
             foreach (var declaration in unit.Aggregates)
             {
                 var name = declaration.Name;
-                var type = new BoundAggregate(name.Text, BoundSpan.From(name), declaration.IsStruct, module.Name, declaration.IsRefStruct);
+                if (declaration.Modifiers.HasFlag(DeclarationModifiers.Abstract) && declaration.Modifiers.HasFlag(DeclarationModifiers.Sealed))
+                    throw Error(name, "A class cannot be both abstract and sealed.");
+                var type = new BoundAggregate(name.Text, BoundSpan.From(name), declaration.IsStruct, module.Name, declaration.IsRefStruct)
+                {
+                    Visibility = declaration.Visibility, Modifiers = declaration.Modifiers,
+                };
                 type.TypeParameters = CreateTypeParameters(declaration.TypeParameters, isMethod: false, owner: type);
                 if (!module.HasType(name.Text))
                 {
@@ -87,7 +92,7 @@ public sealed class KernBinder
 
             foreach (var declaration in unit.Enums)
             {
-                var enumType = BindEnum(declaration, module);
+                var enumType = BindEnum(declaration, module, file);
                 allEnums.Add((file, declaration, enumType));
             }
 
@@ -96,8 +101,10 @@ public sealed class KernBinder
                 var name = declaration.Name;
                 if (module.HasType(name.Text))
                     throw Error(name, $"Duplicate type '{name.Text}'.");
-                var contract = new BoundInterface(name.Text, module.Name);
+                var contract = new BoundInterface(name.Text, module.Name) { Visibility = declaration.Visibility };
                 contract.TypeParameters = CreateTypeParameters(declaration.TypeParameters, isMethod: false, owner: contract);
+                for (var i = 0; i < declaration.GenericParameters.Count; i++)
+                    contract.TypeParameters[i].Variance = declaration.GenericParameters[i].Variance;
                 module.Interfaces.Add(name.Text, contract);
                 allInterfaces.Add((file, declaration, contract));
             }
@@ -127,6 +134,9 @@ public sealed class KernBinder
                 BindInterface(syntax, contract, file);
             }
         }
+
+        foreach (var (_, syntax, contract) in allInterfaces)
+            ValidateInterfaceInheritance(contract, syntax.Name);
 
         // Phase 3: Declare module functions & extension methods; check entry point uniqueness.
         BoundRoutine? entryPoint = null;
@@ -160,12 +170,13 @@ public sealed class KernBinder
                     var result = function.ReturnType is { } annotation
                         ? ResolveType(annotation, file, allowRefAndByRefLike: true)
                         : KernType.Void;
-                    var routine = new BoundRoutine(name.Text, null, parameters, result, MemberVisibility.Public, BoundSpan.From(name))
+                    var routine = new BoundRoutine(name.Text, null, parameters, result, function.Visibility, BoundSpan.From(name))
                     {
                         ModuleName = module.Name,
                         TypeParameters = typeParams,
                         IsExtension = isExtension,
                         IsConst = function.IsConst,
+                        Modifiers = function.Modifiers,
                     };
                     foreach (var tp in typeParams)
                         tp.Owner = routine;
@@ -222,14 +233,32 @@ public sealed class KernBinder
         foreach (var (_, _, type) in allAggregates)
         {
             ValidateOverrides(type);
+            BindExplicitImplementations(type);
             ValidateImplementations(type);
+        }
+
+        foreach (var (file, declaration, type) in allAggregates)
+            BindTypeAttributes(declaration, type, file);
+        foreach (var (file, declaration, routine) in allFunctions)
+            BindRoutineAttributes(routine, declaration.Attributes, declaration.ReturnAttributes, declaration.Parameters, file);
+        foreach (var (file, declaration, type) in allEnums)
+            BindAttributes(declaration.Attributes, type, AttributeTargets.Enum, file);
+        foreach (var (file, declaration, type) in allInterfaces)
+        {
+            BindAttributes(declaration.Attributes, type, AttributeTargets.Interface, file);
+            for (var i = 0; i < declaration.Methods.Count; i++)
+            {
+                var method = declaration.Methods[i];
+                BindRoutineAttributes(type.AllMethods[i], method.Attributes, method.ReturnAttributes, method.Parameters, file);
+            }
         }
 
         // Phase 5: Bind bodies.
         foreach (var (file, syntax, routine) in allFunctions)
         {
             using (PushTypeParameters(routine.TypeParameters))
-                BindBody(routine, syntax.Body, file);
+                if (!routine.Modifiers.HasFlag(DeclarationModifiers.Extern))
+                    BindBody(routine, syntax.Body, file);
         }
 
         foreach (var (file, syntax, type) in allAggregates)
@@ -242,14 +271,22 @@ public sealed class KernBinder
                 for (var i = 0; i < type.Constructors.Count; i++)
                 {
                     var ctorSyntax = i < ctorSyntaxes.Count ? ctorSyntaxes[i] : null;
-                    BindBody(type.Constructors[i], ctorSyntax?.Body ?? [], file, ctorSyntax?.BaseInitializer);
+                    BindBody(type.Constructors[i], ctorSyntax?.Body ?? [], file, ctorSyntax?.BaseInitializer,
+                        FieldInitializers(syntax, isStatic: false));
                 }
                 for (var j = 0; j < type.Methods.Count; j++)
                 {
                     var method = type.Methods[j];
                     using (PushTypeParameters(method.TypeParameters))
-                        BindBody(method, syntax.Methods[j].Body, file);
+                    {
+                        if (method.IsTypeInitializer)
+                            BindBody(method, syntax.StaticConstructor?.Body ?? [], file, initializers: FieldInitializers(syntax, isStatic: true));
+                        else if (j < syntax.Methods.Count && !method.IsAbstract && !method.Modifiers.HasFlag(DeclarationModifiers.Extern))
+                            BindBody(method, syntax.Methods[j].Body, file);
+                    }
                 }
+                for (var j = 0; j < syntax.Properties.Count; j++)
+                    BindPropertyBodies(syntax.Properties[j], type.Properties[j], file);
             }
         }
 
@@ -265,7 +302,7 @@ public sealed class KernBinder
             allEnums.Select(static e => e.Type).ToArray(),
             allInterfaces.Select(static i => i.Type).ToArray())
         {
-            Modules = orderedModules,
+            Modules = orderedModules, Attributes = boundAttributes.ToArray(),
         };
     }
 
@@ -332,6 +369,15 @@ public sealed class KernBinder
 
     private void BindInterface(InterfaceSyntax declaration, BoundInterface contract, FileContext file)
     {
+        contract.Bases = declaration.Bases.Select(syntax =>
+        {
+            var type = ResolveType(syntax, file);
+            if (type.Interface is null && type.ClrType is not { IsInterface: true })
+                throw Error(syntax.Name.First, "An interface can only inherit interfaces.");
+            return type;
+        }).ToArray();
+        foreach (var baseType in contract.Bases)
+            ValidateVariance(baseType, 1, BoundSpan.From(declaration.Name));
         var methods = new Dictionary<string, BoundRoutine>(StringComparer.Ordinal);
         var allMethods = new List<BoundRoutine>(declaration.Methods.Count);
         foreach (var method in declaration.Methods)
@@ -360,6 +406,12 @@ public sealed class KernBinder
             }
         }
         contract.Methods = methods;
+        foreach (var method in allMethods)
+        {
+            ValidateVariance(method.Result, 1, method.Span);
+            foreach (var parameter in method.Parameters)
+                ValidateVariance(parameter.Type, -1, parameter.Span);
+        }
         contract.AllMethods = allMethods;
     }
 
@@ -389,6 +441,8 @@ public sealed class KernBinder
                     throw Error(site, "A struct cannot inherit another type.");
                 if (i != 0 || type.BaseClass is not null || type.ClrBaseClass is not null)
                     throw Error(site, "A base class must be listed first and cannot be repeated.");
+                if (parent.Modifiers.HasFlag(DeclarationModifiers.Sealed))
+                    throw Error(site, $"Cannot inherit sealed type '{parent.Name}'.");
                 type.BaseClass = parent;
                 type.BaseType = parentType;
                 continue;
@@ -470,6 +524,8 @@ public sealed class KernBinder
             var inherited = FindMatchingMethod(type.BaseClass, method);
             if (inherited is not null)
             {
+                if (inherited.Modifiers.HasFlag(DeclarationModifiers.Sealed))
+                    throw Error(method.Span, $"Cannot override sealed method '{inherited.Name}'.");
                 if (inherited.Dispatch == MethodDispatch.NonVirtual)
                     throw Error(method.Span, $"Method '{type.Name}.{method.Name}' has no virtual base method to override.");
                 if (method.Visibility != inherited.Visibility || !SameSignatureWithSubstitution(method, inherited, type.BaseType))
@@ -496,6 +552,16 @@ public sealed class KernBinder
 
             throw Error(method.Span, $"Method '{type.Name}.{method.Name}' has no virtual base method to override.");
         }
+
+        if (type.Modifiers.HasFlag(DeclarationModifiers.Abstract))
+            return;
+        for (var parent = type.BaseClass; parent is not null; parent = parent.BaseClass)
+            foreach (var required in parent.Methods.Where(method => method.IsAbstract))
+            {
+                var implementation = FindMatchingMethod(type, required);
+                if (implementation is null || implementation.IsAbstract || implementation.Dispatch != MethodDispatch.Override)
+                    throw Error(type.Span, $"Type '{type.Name}' does not override abstract method '{parent.Name}.{required.Name}'.");
+            }
 
         var effectiveClrBase = GetEffectiveClrBase(type);
         if (effectiveClrBase is not null)
@@ -641,14 +707,15 @@ public sealed class KernBinder
 
     private void ValidateImplementations(BoundAggregate type)
     {
-        for (var idx = 0; idx < type.Interfaces.Count; idx++)
+        foreach (var contractType in type.InterfaceTypes.SelectMany(InterfaceHierarchy).Distinct().Where(type => type.Interface is not null))
         {
-            var contract = type.Interfaces[idx];
-            var contractType = idx < type.InterfaceTypes.Count ? type.InterfaceTypes[idx] : new KernType(default, Interface: contract);
+            var contract = contractType.Interface!;
             var map = BuildTypeMap(contract.TypeParameters, contractType.GenericArguments);
             var ifaceMethods = contract.AllMethods.Count > 0 ? contract.AllMethods : contract.Methods.Values.ToArray();
             foreach (var signature in ifaceMethods)
             {
+                if (type.Methods.Any(method => method.ExplicitInterface == contractType && method.ExplicitKernMethod == signature))
+                    continue;
                 var method = FindMatchingMethodByNameAndParams(type, signature, map) ?? FindMethod(type, signature.Name);
                 if (method is null)
                     throw Error(type.Span, $"Type '{type.Name}' does not implement '{contract.Name}.{signature.Name}'.");
@@ -660,8 +727,10 @@ public sealed class KernBinder
             }
         }
 
-        foreach (var clrContract in type.ClrInterfaces)
+        foreach (var clrContractType in type.ClrInterfaceTypes.Concat(
+            type.InterfaceTypes.SelectMany(InterfaceHierarchy).Where(candidate => candidate.ClrType is { IsInterface: true })).Distinct())
         {
+            var clrContract = clrContractType.ClrType!;
             var requiredInterfaces = new List<Type> { clrContract };
             try
             {
@@ -686,9 +755,11 @@ public sealed class KernBinder
 
                 foreach (var signature in methods)
                 {
-                    if (!signature.IsAbstract)
+                    if (!signature.IsAbstract || type.Methods.Any(method => method.ExplicitClrMethod == signature))
                         continue;
-                    if (!TryImportClrMethodSignature(signature, type.Span.Start, out var paramTypes, out var returnType, out var reason))
+                    var interfaceMap = clrContractType.IsGenericInstance && KernType.SameClrType(iface, clrContract)
+                        ? BuildClrGenericMap(clrContract, clrContractType.GenericArguments) : null;
+                    if (!TryImportClrMethodSignature(signature, type.Span.Start, out var paramTypes, out var returnType, out var reason, interfaceMap))
                         throw Error(type.Span, $"Interface method '{iface.FullName}.{signature.Name}' has an unsupported signature: {reason}.");
 
                     BoundRoutine? method = null;
@@ -756,14 +827,18 @@ public sealed class KernBinder
         return true;
     }
 
-    private BoundEnum BindEnum(EnumSyntax declaration, ModuleScope module)
+    private BoundEnum BindEnum(EnumSyntax declaration, ModuleScope module, FileContext file)
     {
         var name = declaration.Name;
         if (module.HasType(name.Text))
             throw Error(name, $"Duplicate type '{name.Text}'.");
 
-        var members = new Dictionary<string, int>(declaration.Members.Count, StringComparer.Ordinal);
-        long next = 0;
+        var underlying = declaration.UnderlyingType is { } raw ? ResolveType(raw, file) : new KernType(PrimitiveTypeCode.Int32);
+        if (!underlying.IsInteger)
+            throw Error(name, "Enum underlying type must be a fixed-width integer.");
+        var (minimum, maximum) = IntegerBounds(underlying.Primitive);
+        var members = new Dictionary<string, long>(declaration.Members.Count, StringComparer.Ordinal);
+        decimal next = 0;
         foreach (var member in declaration.Members)
         {
             var memberName = member.Name.Text;
@@ -773,18 +848,21 @@ public sealed class KernBinder
             var value = next;
             if (member.Value is { } literal)
             {
-                if (!long.TryParse(literal.Text, NumberStyles.None, CultureInfo.InvariantCulture, out value))
-                    throw Error(literal, "Expected an Int32 enum value.");
-                if (member.Negative)
-                    value = -value;
+                if (!TryReadMagnitude(ReadNumericParts(literal.Text), out var magnitude))
+                    throw Error(literal, declaration.UnderlyingType is null ? "Expected an Int32 enum value." : "Expected an integer enum value.");
+                value = member.Negative ? -(decimal)magnitude : magnitude;
             }
-            if (value is < int.MinValue or > int.MaxValue)
-                throw Error(member.Value ?? member.Name, "Enum value is out of range for Int32.");
-            if (!members.TryAdd(memberName, (int)value))
+            if (value < minimum || value > maximum)
+                throw Error(member.Value ?? member.Name, $"Enum value is out of range for {underlying.Primitive}.");
+            var bits = underlying.IsUnsignedInteger ? unchecked((long)(ulong)value) : (long)value;
+            if (!members.TryAdd(memberName, bits))
                 throw Error(member.Name, $"Duplicate enum member '{name.Text}.{memberName}'.");
             next = value + 1;
         }
-        var type = new BoundEnum(name.Text, members, module.Name);
+        var type = new BoundEnum(name.Text, members, module.Name)
+        {
+            Visibility = declaration.Visibility, Underlying = underlying.Primitive,
+        };
         module.Enums.Add(type.Name, type);
         return type;
     }
@@ -805,8 +883,10 @@ public sealed class KernBinder
         {
             foreach (var ctorSyntax in ctorSyntaxes)
             {
+                if (type.IsStruct && ctorSyntax.Visibility == MemberVisibility.Protected)
+                    throw Error(ctorSyntax.Name ?? declaration.Name, "A struct constructor cannot be protected.");
                 var ctor = new BoundRoutine(".ctor", type, BindParameters(ctorSyntax.Parameters, 1, file, allowRefAndByRefLike: true),
-                    KernType.Void, MemberVisibility.Public, type.Span);
+                    KernType.Void, ctorSyntax.Visibility, type.Span);
                 if (ctors.Any(existing => SameParameterList(existing, ctor)))
                     throw Error(type.Span, $"Duplicate constructor on '{type.Name}'.");
                 ctors.Add(ctor);
@@ -828,14 +908,17 @@ public sealed class KernBinder
             var fieldType = ResolveType(field.Type, file, allowRefAndByRefLike: type.IsRefStruct);
             if (!type.IsRefStruct && (fieldType.IsByRef || fieldType.IsByRefLike))
                 throw Error(field.Name, $"Ref or byref-like type '{fieldType}' cannot be stored in a field of '{type.Name}'.");
-            var symbol = new BoundField(name, fieldType, field.Visibility, BoundSpan.From(field.Name));
+            var symbol = new BoundField(name, fieldType, field.Visibility, BoundSpan.From(field.Name))
+            {
+                Owner = type, IsStatic = field.Modifiers.HasFlag(DeclarationModifiers.Static), IsInitOnly = field.IsConst,
+            };
             scope.Fields.Add(name, symbol);
             fields[i] = symbol;
         }
         type.Fields = fields;
 
-        var methods = new BoundRoutine[declaration.Methods.Count];
-        for (var i = 0; i < methods.Length; i++)
+        var methods = new List<BoundRoutine>();
+        for (var i = 0; i < declaration.Methods.Count; i++)
         {
             var method = declaration.Methods[i];
             if (method.Dispatch != MethodDispatch.NonVirtual && (type.IsStruct || method.Visibility == MemberVisibility.Private))
@@ -845,7 +928,13 @@ public sealed class KernBinder
             }
             if (type.IsStruct && method.Visibility == MemberVisibility.Protected)
                 throw Error(method.Name, "A struct method cannot be protected.");
-            var name = method.Name.Text;
+            var isStatic = method.Modifiers.HasFlag(DeclarationModifiers.Static);
+            var isAbstract = method.Modifiers.HasFlag(DeclarationModifiers.Abstract);
+            if (isStatic && (method.Dispatch != MethodDispatch.NonVirtual || isAbstract))
+                throw Error(method.Name, "A static method cannot be virtual, override, or abstract.");
+            if (isAbstract && (!type.Modifiers.HasFlag(DeclarationModifiers.Abstract) || method.Visibility == MemberVisibility.Private))
+                throw Error(method.Name, "An abstract method requires an abstract class and non-private visibility.");
+            var name = method.IsOperator ? OperatorName(method.Name, method.Parameters.Count) : method.Name.Text;
             var typeParams = CreateTypeParameters(method.TypeParameters, isMethod: true, owner: null);
             using (PushTypeParameters(typeParams))
             {
@@ -853,24 +942,40 @@ public sealed class KernBinder
                 var result = method.ReturnType is { } annotation
                     ? ResolveType(annotation, file, allowRefAndByRefLike: true)
                     : KernType.Void;
-                var symbol = new BoundRoutine(name, type, BindParameters(method.Parameters, 1, file, allowRefAndByRefLike: true),
-                    result, method.Visibility, BoundSpan.From(method.Name))
+                var symbol = new BoundRoutine(name, type, BindParameters(method.Parameters, isStatic ? 0 : 1, file, allowRefAndByRefLike: true),
+                    result, method.ExplicitInterface is null ? method.Visibility : MemberVisibility.Private, BoundSpan.From(method.Name))
                 {
-                    Dispatch = method.Dispatch,
+                    Dispatch = isAbstract && method.Dispatch == MethodDispatch.NonVirtual ? MethodDispatch.Virtual : method.Dispatch,
                     TypeParameters = typeParams,
-                    IsConst = method.IsConst,
+                    Modifiers = method.Modifiers,
+                    IsConst = method.IsConst || type.Modifiers.HasFlag(DeclarationModifiers.Readonly) && !isStatic,
+                    IsOperator = method.IsOperator,
+                    ExplicitInterface = method.ExplicitInterface is { } explicitType ? ResolveType(explicitType, file) : null,
                 };
                 foreach (var tp in typeParams)
                     tp.Owner = symbol;
 
-                var group = scope.GetOrCreateMethodGroup(name);
-                if (group.Any(existing => SameParameterList(existing, symbol)))
-                    throw Error(method.Name, $"Duplicate method '{type.Name}.{name}'.");
-                group.Add(symbol);
-                scope.Methods.TryAdd(name, symbol);
-                methods[i] = symbol;
+                if (symbol.ExplicitInterface is null)
+                {
+                    var group = scope.GetOrCreateMethodGroup(name);
+                    if (group.Any(existing => SameParameterList(existing, symbol)))
+                        throw Error(method.Name, $"Duplicate method '{type.Name}.{name}'.");
+                    group.Add(symbol);
+                    scope.Methods.TryAdd(name, symbol);
+                }
+                if (method.IsOperator && (method.Visibility != MemberVisibility.Public || result.IsVoid ||
+                    !symbol.Parameters.Any(parameter => parameter.Type.Aggregate == type)))
+                    throw Error(method.Name, "An operator requires public visibility, a result, and an operand of its declaring type.");
+                methods.Add(symbol);
             }
         }
+        if (declaration.StaticConstructor is not null || declaration.Fields.Any(field =>
+                field.Modifiers.HasFlag(DeclarationModifiers.Static) && field.Initializer is not null))
+            methods.Add(new BoundRoutine(".cctor", type, [], KernType.Void, MemberVisibility.Private, type.Span)
+            {
+                Modifiers = DeclarationModifiers.Static,
+            });
+        type.Properties = declaration.Properties.Select(property => BindPropertyDeclaration(property, type, scope, file)).ToArray();
         type.Methods = methods;
     }
 
@@ -887,8 +992,20 @@ public sealed class KernBinder
             var parameter = parameters[i];
             if (!names.Add(parameter.Name.Text))
                 throw Error(parameter.Name, $"Duplicate parameter '{parameter.Name.Text}'.");
-            result[i] = new BoundVariable(parameter.Name.Text, ResolveType(parameter.Type, file, allowRefAndByRefLike),
-                firstArgument + i, true, BoundSpan.From(parameter.Name));
+            var type = ResolveType(parameter.Type, file, allowRefAndByRefLike);
+            if (parameter.Modifier is ParameterModifier.Out or ParameterModifier.In)
+            {
+                if (type.IsByRef)
+                    throw Error(parameter.Name, "A parameter can have only one reference modifier.");
+                type = parameter.Modifier == ParameterModifier.In ? type.AsForcedConst.AsByRef : type.AsByRef;
+            }
+            if (parameter.Modifier == ParameterModifier.Params && (i != parameters.Count - 1 || type.ArrayRank != 1 || type.IsByRef))
+                throw Error(parameter.Name, "A params parameter must be the last parameter and have a vector type.");
+            var defaultValue = parameter.Default is { } expression ? BindDefaultValue(expression, type, parameter.Name, file) : null;
+            result[i] = new BoundVariable(parameter.Name.Text, type, firstArgument + i, true, BoundSpan.From(parameter.Name))
+            {
+                ParameterModifier = parameter.Modifier, DefaultValue = defaultValue,
+            };
         }
         return result;
     }
@@ -944,11 +1061,16 @@ public sealed class KernBinder
         }
     }
 
-    private void BindBody(BoundRoutine routine, IReadOnlyList<StatementSyntax> statements, FileContext file, BaseInitializerSyntax? initializer = null)
+    private void BindBody(BoundRoutine routine, IReadOnlyList<StatementSyntax> statements, FileContext file,
+        BaseInitializerSyntax? initializer = null, IReadOnlyList<StatementSyntax>? initializers = null)
     {
         var scope = new RoutineScope(routine, file);
         foreach (var parameter in routine.Parameters)
+        {
             scope.Names.Variables.Add(parameter.Name, parameter);
+            if (parameter.ParameterModifier == ParameterModifier.Out)
+                scope.Unassigned.Add(parameter);
+        }
 
         if (routine.IsConstructor)
         {
@@ -959,7 +1081,7 @@ public sealed class KernBinder
             if (owner.BaseClass is { } parent)
             {
                 var span = initializer is not null ? BoundSpan.From(initializer.Keyword) : routine.Span;
-                var ctorCandidates = aggregateScopes[parent].Constructors;
+                var ctorCandidates = AccessibleConstructors(parent, owner, span, baseInitializer: true);
                 var map = owner.BaseType is { IsGenericInstance: true } bt
                     ? BuildTypeMap(parent.TypeParameters, bt.GenericArguments)
                     : EmptyTypeMap;
@@ -977,11 +1099,13 @@ public sealed class KernBinder
             }
         }
 
-        scope.SelfAvailable = true;
-        var body = BindStatements(statements, scope);
+        scope.SelfAvailable = !routine.IsStatic;
+        var body = BindStatements(initializers is { Count: > 0 } ? initializers.Concat(statements).ToArray() : statements, scope);
         if (!routine.Result.IsVoid && (body.Count == 0 || body[^1].FallsThrough))
             throw Error(routine.Span, $"{(routine.Owner is null ? "Function" : "Method")} '{routine.Name}' must return a value.");
 
+        if (body.Count == 0 || body[^1].FallsThrough)
+            CheckOutParameters(scope, routine.Span);
         routine.Body = body;
         routine.Locals = scope.Locals;
     }
@@ -1037,7 +1161,12 @@ public sealed class KernBinder
 
                 var span = BoundSpan.From(variable.Name);
                 var varType = expected ?? value.Type;
-                var symbol = new BoundVariable(variable.Name.Text, varType, scope.Locals.Count, false, span);
+                if (variable.IsConst && !varType.IsByRef)
+                    varType = varType.AsConst;
+                var symbol = new BoundVariable(variable.Name.Text, varType, scope.Locals.Count, false, span)
+                {
+                    IsReadOnlyBinding = variable.IsConst,
+                };
                 scope.Names.Variables.Add(symbol.Name, symbol);
                 scope.Locals.Add(symbol);
                 if (varType.IsByRef && value is BoundRef boundRef)
@@ -1045,6 +1174,17 @@ public sealed class KernBinder
                 if (symbol.Type.IsNullable && !value.Type.IsNullable)
                     scope.NarrowedNonNull.Add(symbol);
                 return new BoundDeclaration(symbol, value, span);
+            }
+            case DestructureSyntax destructure:
+                return BindDestructure(destructure, scope);
+            case ForSyntax loop:
+                return BindFor(loop, scope);
+            case ThrowSyntax raised:
+                return BindThrow(raised, scope);
+            case ExpressionStatementSyntax expression:
+            {
+                var bound = BindExpression(expression.Expression, scope, expectedType: KernType.Void);
+                return new BoundExpressionStatement(bound, bound.Span);
             }
             case AssignmentSyntax assignment:
                 return BindAssignment(assignment, scope);
@@ -1067,9 +1207,14 @@ public sealed class KernBinder
                 var condition = BindCondition(loop.Keyword, loop.Condition, scope);
                 var (trueNarrow, _) = ExtractNullNarrowing(loop.Condition, scope);
                 scope.NarrowedNonNull.UnionWith(trueNarrow);
+                var beforeLoop = new HashSet<BoundVariable>(scope.Unassigned);
+                var previousNames = scope.Names;
+                scope.Names = WithTruePatternBindings(previousNames, condition);
                 scope.LoopDepth++;
                 var body = BindBlock(loop.Body, scope);
                 scope.LoopDepth--;
+                scope.Names = previousNames;
+                scope.Unassigned.UnionWith(beforeLoop);
                 scope.NarrowedNonNull = saved;
                 foreach (var v in assigned)
                     scope.NarrowedNonNull.Remove(v);
@@ -1081,11 +1226,15 @@ public sealed class KernBinder
                 return new BoundLoopJump(jump.IsBreak, BoundSpan.From(jump.Keyword));
             case DeferSyntax deferred:
                 var outerLoopDepth = scope.LoopDepth;
+                var beforeCleanup = new HashSet<BoundVariable>(scope.Unassigned);
+                var beforeNarrowing = new HashSet<BoundVariable>(scope.NarrowedNonNull);
                 scope.LoopDepth = 0;
                 scope.DeferDepth++;
                 var cleanup = BindBlock(deferred.Body, scope);
                 scope.DeferDepth--;
                 scope.LoopDepth = outerLoopDepth;
+                scope.Unassigned = beforeCleanup;
+                scope.NarrowedNonNull = beforeNarrowing;
                 return new BoundDefer(cleanup, BoundSpan.From(deferred.Keyword));
             default:
                 throw new CompilationException("Unsupported statement.");
@@ -1095,13 +1244,18 @@ public sealed class KernBinder
     private BoundIf BindIf(IfSyntax branch, RoutineScope scope)
     {
         var condition = BindCondition(branch.Keyword, branch.Condition, scope);
+        var names = scope.Names;
+        scope.Names = WithTruePatternBindings(names, condition);
         var (trueNarrow, falseNarrow) = ExtractNullNarrowing(branch.Condition, scope);
         var before = new HashSet<BoundVariable>(scope.NarrowedNonNull);
-
+        var previouslyUnassigned = new HashSet<BoundVariable>(scope.Unassigned);
         scope.NarrowedNonNull = new HashSet<BoundVariable>(before);
         scope.NarrowedNonNull.UnionWith(trueNarrow);
         var body = BindBlock(branch.Body, scope);
+        scope.Names = names;
         var afterBody = scope.NarrowedNonNull;
+        var bodyUnassigned = scope.Unassigned;
+        scope.Unassigned = previouslyUnassigned;
 
         BoundStatement? alternative = null;
         var afterAlt = new HashSet<BoundVariable>(before);
@@ -1115,6 +1269,10 @@ public sealed class KernBinder
 
         var bodyFalls = body.FallsThrough;
         var altFalls = alternative?.FallsThrough ?? true;
+        if (!altFalls)
+            scope.Unassigned = bodyUnassigned;
+        else if (bodyFalls)
+            scope.Unassigned.UnionWith(bodyUnassigned);
         if (bodyFalls && altFalls)
         {
             afterBody.IntersectWith(afterAlt);
@@ -1217,8 +1375,20 @@ public sealed class KernBinder
 
         var expected = scope.Routine.Result;
         var span = BoundSpan.From(exit.Keyword);
+        if (scope.InferLambdaResult)
+        {
+            if (exit.Value is { } expression)
+            {
+                var inferred = BindExpression(expression, scope);
+                scope.Routine.Result = inferred.Type;
+                scope.InferLambdaResult = false;
+                return new BoundReturn(inferred, span);
+            }
+            scope.InferLambdaResult = false;
+        }
         if (exit.Value is null)
         {
+            CheckOutParameters(scope, span);
             if (!expected.IsVoid)
                 throw Error(exit.Keyword, "Expected a return value.");
             return new BoundReturn(null, span);
@@ -1282,6 +1452,7 @@ public sealed class KernBinder
     {
         BoundExpression target;
         Token site;
+        var eventOperation = assignment.Operator is { Text: "+=" or "-=" } eventOp ? eventOp.Text : null;
         if (assignment.Target is NameSyntax name)
         {
             if (!name.Name.IsQualified)
@@ -1290,20 +1461,25 @@ public sealed class KernBinder
                 if (site.Text == "self")
                     throw Error(site, "Cannot assign to 'self'.");
                 var variable = FindVariable(site, scope);
+                RegisterLambdaCapture(variable, scope, site);
                 if (variable.IsParameter && !variable.Type.IsByRef)
                     throw Error(site, $"Cannot assign to parameter '{site.Text}'.");
+                if (assignment.Operator is { Text: not "=" } && scope.Unassigned.Contains(variable))
+                    throw Error(site, $"Variable '{site.Text}' is not definitely assigned.");
+                if (variable.IsReadOnlyBinding && (!variable.Type.IsByRef || assignment.Value is RefSyntax))
+                    throw Error(site, $"Cannot reassign const variable '{site.Text}'.");
                 target = new BoundVariablePlace(variable, BoundSpan.From(site));
             }
             else
             {
                 site = name.Name.Suffix[^1];
-                target = BindName(name.Name, scope, name.Name.Suffix.Count, write: true);
+                target = BindName(name.Name, scope, name.Name.Suffix.Count, write: true, eventOperation: eventOperation);
             }
         }
         else if (assignment.Target is FieldAccessSyntax field)
         {
             site = field.Field;
-            target = BindMember(BindExpression(field.Receiver, scope), site, scope.Routine.Owner, scope.File, write: true);
+            target = BindFieldAccess(field, scope, 0, write: true, eventOperation);
         }
         else if (assignment.Target is IndexSyntax index)
         {
@@ -1313,6 +1489,14 @@ public sealed class KernBinder
         else
         {
             throw Error(assignment.Target.Token, "Expected a variable, field, or array element as assignment target.");
+        }
+
+        if (target is ClrEventPlace @event)
+        {
+            var handler = RequireType(site, @event.Type,
+                BindExpression(assignment.Value, scope, expectedType: @event.Type), "Event handler");
+            var call = new BoundClrCall(@event.Accessor, @event.ReceiverType, @event.Receiver, [handler], KernType.Void, @event.Span);
+            return new BoundExpressionStatement(call, @event.Span);
         }
 
         // Const mutability checks (#8)
@@ -1331,6 +1515,18 @@ public sealed class KernBinder
             throw Error(site, "Cannot assign a field of a temporary or read-only struct.");
         if (target is not BoundPlace place)
             throw Error(site, "Expected a writable assignment target.");
+        if (place is BoundFieldPlace { Field.IsInitOnly: true } fieldPlace &&
+            (!scope.Routine.IsConstructor || scope.Routine.Owner != fieldPlace.Field.Owner || fieldPlace.Receiver is not BoundSelf) ||
+            place is BoundStaticFieldPlace { Field.IsInitOnly: true } staticPlace &&
+            (!scope.Routine.IsTypeInitializer || scope.Routine.Owner != staticPlace.Field.Owner))
+            throw Error(site, "A const field can only be assigned in its declaring constructor.");
+
+        if (assignment.Operator is { Text: not "=" } op)
+        {
+            if (place is BoundVariablePlace { Type.IsByRef: true })
+                place = new BoundDeref(place, place.Span);
+            return BindCompoundAssignment(place, op, assignment.Value, scope);
+        }
 
         // Assigning through a ref variable writes to the referent unless assigning a ref value itself.
         if (place is BoundVariablePlace { Variable.Type.IsByRef: true } refPlace)
@@ -1345,12 +1541,21 @@ public sealed class KernBinder
                     scope.RefLifetimes[refPlace.Variable] = GetRefLifetime(br.Place, scope);
                 return new BoundAssignment(refPlace, RequireType(site, refPlace.Variable.Type, newRef, "Variable"), refPlace.Span);
             }
+            if (innerTarget.IsConst || refPlace.Variable.ParameterModifier == ParameterModifier.In)
+                throw Error(site, $"Cannot mutate through readonly reference '{site.Text}'.");
             var derefVal = BindExpression(assignment.Value, scope, expectedType: innerTarget);
             derefVal = RequireType(site, innerTarget, derefVal, "Variable");
+            scope.Unassigned.Remove(refPlace.Variable);
             return new BoundAssignment(new BoundDeref(refPlace, refPlace.Span), derefVal, refPlace.Span);
         }
 
         var value = BindExpression(assignment.Value, scope, expectedType: target.Type);
+        if (place is BoundPropertyPlace property)
+        {
+            var call = new BoundCall(property.Accessor, property.Receiver,
+                property.Indices.Append(RequireType(site, property.Type, value, "Property")).ToArray(), property.Span);
+            return new BoundExpressionStatement(call, property.Span);
+        }
         if (place is ClrSetter setter)
         {
             value = RequireType(site, setter.Type, value, "CLR member");
@@ -1376,13 +1581,15 @@ public sealed class KernBinder
             else
                 scope.NarrowedNonNull.Add(assignedVar.Variable);
         }
+        if (place is BoundVariablePlace assigned)
+            scope.Unassigned.Remove(assigned.Variable);
         return new BoundAssignment(place, value, place.Span);
     }
 
     private static bool IsConstAccess(BoundExpression receiver) => receiver.Type.IsConst;
 
     private BoundExpression BindName(QualifiedName name, RoutineScope scope, int fieldCount, bool write = false,
-        bool applyNarrowing = false, bool autoDeref = true)
+        bool applyNarrowing = false, bool autoDeref = true, string? eventOperation = null)
     {
         BoundExpression value;
         var start = 0;
@@ -1391,7 +1598,8 @@ public sealed class KernBinder
         {
             var owner = scope.Routine.Owner ?? throw Error(name.First, "'self' is only available in an instance member.");
             if (!scope.SelfAvailable)
-                throw Error(name.First, "'self' is not available in base constructor arguments.");
+                throw Error(name.First, scope.Routine.IsStatic ? "'self' is only available in an instance member."
+                    : "'self' is not available in base constructor arguments.");
             var selfType = new KernType(default, owner);
             if (scope.Routine.IsConst)
                 selfType = selfType.AsConst;
@@ -1402,6 +1610,9 @@ public sealed class KernBinder
             var variable = scope.Names.Find(name.First.Text);
             if (variable is not null)
             {
+                RegisterLambdaCapture(variable, scope, name.First);
+                if (scope.Unassigned.Contains(variable) && !write)
+                    throw Error(name.First, $"Variable '{variable.Name}' is not definitely assigned.");
                 value = new BoundVariablePlace(variable, span);
                 if (variable.Type.IsByRef && (fieldCount > 0 || autoDeref) && !write)
                     value = new BoundDeref(value, span);
@@ -1412,7 +1623,7 @@ public sealed class KernBinder
             {
                 value = enumValue;
             }
-            else if (BindStaticMember(name, fieldCount, scope.File, write, scope.Routine.Owner, out start) is { } staticMember)
+            else if (BindStaticMember(name, fieldCount, scope.File, write, scope.Routine.Owner, out start, eventOperation) is { } staticMember)
             {
                 value = staticMember;
             }
@@ -1423,7 +1634,8 @@ public sealed class KernBinder
         }
 
         for (var i = start; i < fieldCount; i++)
-            value = BindMember(value, name.Suffix[i], scope.Routine.Owner, scope.File, write && i == fieldCount - 1);
+            value = BindMember(value, name.Suffix[i], scope.Routine.Owner, scope.File, write && i == fieldCount - 1,
+                i == fieldCount - 1 ? eventOperation : null);
         return value;
     }
 
@@ -1483,7 +1695,8 @@ public sealed class KernBinder
         return false;
     }
 
-    private BoundExpression BindMember(BoundExpression receiver, Token name, BoundAggregate? owner, FileContext file, bool write = false)
+    private BoundExpression BindMember(BoundExpression receiver, Token name, BoundAggregate? owner, FileContext file,
+        bool write = false, string? eventOperation = null)
     {
         if (receiver.Type.IsByRef)
             receiver = new BoundDeref(receiver, receiver.Span);
@@ -1506,8 +1719,12 @@ public sealed class KernBinder
         {
             if (TryFindKernField(receiver, name, owner, propagateConst) is { } kernField)
                 return kernField;
+            if (FindProperty(receiver.Type.Aggregate, name.Text, isStatic: false) is { } property)
+                return BindKernProperty(property, receiver, [], name, write, owner);
             if (GetEffectiveClrBase(receiver.Type.Aggregate) is { } clrBase)
             {
+                if (eventOperation is not null && TryBindEvent(clrBase, receiver, name, eventOperation, owner) is { } baseEvent)
+                    return baseEvent;
                 if (TryBindClrProperty(clrBase, receiver, name, null, write, owner) is { } baseProp)
                     return baseProp;
                 if (TryBindClrField(clrBase, receiver, name, write, owner, propagateConst) is { } baseField)
@@ -1519,6 +1736,8 @@ public sealed class KernBinder
         if (receiver.Type.Primitive != default || receiver.Type.ClrType is not null)
         {
             var type = ClrReceiverType(receiver.Type, name);
+            if (eventOperation is not null && TryBindEvent(type, receiver, name, eventOperation, owner) is { } @event)
+                return @event;
             if (TryBindClrProperty(type, receiver, name, null, write, owner) is { } property)
                 return property;
             if (TryBindClrField(type, receiver, name, write, owner, propagateConst) is { } field)
@@ -1545,15 +1764,34 @@ public sealed class KernBinder
         throw Error(name, $"Nullable value type '{receiver.Type}' has no member '{name.Text}'.");
     }
 
-    private BoundExpression? BindStaticMember(QualifiedName name, int fieldCount, FileContext file, bool write, BoundAggregate? owner, out int consumed)
+    private BoundExpression? BindStaticMember(QualifiedName name, int fieldCount, FileContext file, bool write,
+        BoundAggregate? owner, out int consumed, string? eventOperation = null)
     {
         for (var i = 0; i < fieldCount; i++)
         {
             var typeQName = new QualifiedName(name.First, name.Suffix.Take(i).ToArray());
+            var member = name.Suffix[i];
+            if (TryResolveKernType(typeQName, null, file) is { Aggregate: { } aggregate } kernType &&
+                aggregateScopes[aggregate].Fields.TryGetValue(member.Text, out var declaredField) && declaredField.IsStatic)
+            {
+                CheckAccess(member, "Field", declaredField.Visibility, aggregate, owner, owner);
+                consumed = i + 1;
+                return new BoundStaticFieldPlace(declaredField, kernType, declaredField.Type, BoundSpan.From(member));
+            }
+            if (TryResolveKernType(typeQName, null, file)?.Aggregate is { } propertyOwner &&
+                FindProperty(propertyOwner, member.Text, isStatic: true) is { } declaredProperty)
+            {
+                consumed = i + 1;
+                return BindKernProperty(declaredProperty, null, [], member, write && i == fieldCount - 1, owner);
+            }
             if (FindClrTypeWithImports(typeQName, file) is not { } type)
                 continue;
-            var member = name.Suffix[i];
             var isWrite = write && i == fieldCount - 1;
+            if (i == fieldCount - 1 && eventOperation is not null && TryBindEvent(type, null, member, eventOperation, owner) is { } @event)
+            {
+                consumed = i + 1;
+                return @event;
+            }
             if (TryBindClrProperty(type, null, member, null, isWrite, owner) is { } property)
             {
                 consumed = i + 1;
@@ -1572,6 +1810,16 @@ public sealed class KernBinder
     private BoundExpression BindIndex(IndexSyntax index, RoutineScope scope, int depth, bool write = false)
     {
         var receiver = BindExpression(index.Receiver, scope, depth + 1);
+        if (receiver.Type.ArrayDepth > 0 && (receiver.Type.ArrayRank > 1 || index.Indices.Count > 1))
+        {
+            if (index.Indices.Count != receiver.Type.ArrayRank)
+                throw Error(index.Opening, $"Array requires {receiver.Type.ArrayRank} indices.");
+            if (receiver.Type.IsNullable || (write && receiver.Type.IsConst))
+                throw Error(index.Opening, "Cannot access this multidimensional array through a nullable or read-only receiver.");
+            var span = BoundSpan.From(index.Opening);
+            return new BoundMultiIndex(receiver, index.Indices.Select(item =>
+                BindArrayInteger(item, scope, depth, "index")).ToArray(), span);
+        }
         if (receiver.Type.IsNullable)
             throw Error(index.Opening, $"Cannot index nullable type '{receiver.Type}'.");
         if (receiver.Type.ArrayDepth != 0)
@@ -1581,6 +1829,15 @@ public sealed class KernBinder
             if (receiver.Type.IsConst)
                 elemType = elemType.AsConst;
             return new BoundIndex(receiver, offset, BoundSpan.From(index.Opening), elemType);
+        }
+
+        if (receiver.Type.Aggregate is { } aggregate && FindProperty(aggregate, "self", isStatic: false) is { } indexer)
+        {
+            if (index.Indices.Count != indexer.Parameters.Count)
+                throw Error(index.Opening, $"Indexer requires {indexer.Parameters.Count} arguments.");
+            var indices = index.Indices.Select((argument, i) => BindExpression(argument, scope, depth + 1,
+                indexer.Parameters[i].Type)).ToArray();
+            return BindKernProperty(indexer, receiver, indices, index.Opening, write, scope.Routine.Owner);
         }
 
         if (receiver.Type.Primitive != default || receiver.Type.ClrType is not null)
@@ -1667,7 +1924,7 @@ public sealed class KernBinder
             if (!TryImportClrTypeWithMap(property.PropertyType, NullableMetadata.IsPropertyNullable(property),
                     NullableMetadata.IsArrayElementNullable(property), clrTypeMap, out var propType, out _))
                 throw Error(site, $"{Subject()} has an unsupported signature.");
-            matchType = propType;
+            matchType = NullableMetadata.ApplyArrayLayers(propType, property);
         }
         if (match is null)
             return null;
@@ -1684,7 +1941,8 @@ public sealed class KernBinder
         var result = matchType!.Value;
         var span = BoundSpan.From(site);
         if (write)
-            return new ClrSetter(method, type, receiver, index, result, span);
+            return new ClrSetter(method, type, receiver, index, result, span,
+                match.GetGetMethod(true) is { } getter && IsClrMemberAccessible(getter, type, owner) ? getter : null);
         return new BoundClrCall(method, type, receiver, index is null ? [] : [index], result, span);
     }
 
@@ -1712,6 +1970,7 @@ public sealed class KernBinder
         if (!TryImportClrTypeWithMap(field.FieldType, NullableMetadata.IsFieldNullable(field),
                 NullableMetadata.IsArrayElementNullable(field), clrTypeMap, out var fieldType, out var reason))
             throw Error(name, $"CLR field '{type.FullName}.{name.Text}' has an unsupported signature: {reason}.");
+        fieldType = NullableMetadata.ApplyArrayLayers(fieldType, field);
         if (propagateConst && !IsTriviallyImmutable(fieldType))
             fieldType = fieldType.AsConst;
         return new BoundClrFieldPlace(field, type, receiver, fieldType, BoundSpan.From(name));
@@ -1792,11 +2051,11 @@ public sealed class KernBinder
             : EmptyTypeMap;
         for (var type = receiver.Type.Aggregate; type is not null; type = type.BaseClass)
         {
-            if (!aggregateScopes[type].Fields.TryGetValue(name.Text, out var field))
+            if (!aggregateScopes[type].Fields.TryGetValue(name.Text, out var field) || field.IsStatic)
                 continue;
             CheckAccess(name, "Field", field.Visibility, type, receiver.Type.Aggregate, owner);
             var effective = field.Type.Substitute(ownerMap);
-            if (propagateConst && !IsTriviallyImmutable(effective))
+            if ((propagateConst || field.IsInitOnly) && !IsTriviallyImmutable(effective))
                 effective = effective.AsConst;
             return new BoundFieldPlace(receiver, field, BoundSpan.From(name), effective);
         }
@@ -1852,7 +2111,9 @@ public sealed class KernBinder
                     throw Error(creation.Token, $"Cannot instantiate interface '{className}'.");
                 if (kernType.Aggregate is { } agg)
                 {
-                    var ctors = aggregateScopes[agg].Constructors;
+                    if (agg.Modifiers.HasFlag(DeclarationModifiers.Abstract))
+                    throw Error(creation.Token, $"Cannot instantiate abstract type '{agg.Name}'.");
+                var ctors = AccessibleConstructors(agg, scope.Routine.Owner, span, baseInitializer: false);
                     var map = BuildTypeMap(agg.TypeParameters, kernType.GenericArguments);
                     var (ctor, args) = BindKernOverload(ctors, call.Arguments, [], span, scope, depth, map, isConstructor: true, targetName: agg.Name);
                     return new BoundNew(agg, args, span, kernType, ctor);
@@ -1887,7 +2148,20 @@ public sealed class KernBinder
         }
 
         if (call is MemberCallSyntax member)
+        {
+            if (member.Receiver is GenericNameSyntax generic &&
+                TryResolveKernType(generic.Name, generic.TypeArguments, scope.File) is { Aggregate: { } owner } staticType)
+            {
+                var methods = CollectMethods(owner, member.Method.Text, scope.Routine.Owner, member.Method, staticOnly: true);
+                if (methods.Count == 0)
+                    throw Error(member.Method, $"Type '{staticType}' has no static method '{member.Method.Text}'.");
+                var map = BuildTypeMap(owner.TypeParameters, staticType.GenericArguments);
+                var (method, args, result, typeArguments) = BindKernOverloadWithGenerics(methods, member.Arguments,
+                    ResolveOptionalTypeArguments(member.TypeArguments, scope.File), span, scope, depth, map, false, member.Method.Text);
+                return new BoundCall(method, null, args, span, result, typeArguments) { StaticOwnerType = staticType };
+            }
             return BindInstanceCall(call, member.Method, BindExpression(member.Receiver, scope, depth + 1), member.TypeArguments, scope, depth);
+        }
 
         var callSyntax = (CallSyntax)call;
         var name = callSyntax.Callee;
@@ -1956,6 +2230,17 @@ public sealed class KernBinder
             return new BoundCall(selected, null, args, span, retType, inferredTypeArgs);
         }
 
+        if (TryResolveKernType(receiverQName, null, scope.File)?.Aggregate is { } kernStatic)
+        {
+            var candidates = CollectMethods(kernStatic, methodName.Text, scope.Routine.Owner, methodName, staticOnly: true);
+            if (candidates.Count > 0)
+            {
+                var (selected, args, result, generics) = BindKernOverloadWithGenerics(candidates, call.Arguments,
+                    explicitTypeArgs, span, scope, depth, EmptyTypeMap, false, methodName.Text);
+                return new BoundCall(selected, null, args, span, result, generics);
+            }
+        }
+
         if (FindClrTypeWithImports(receiverQName, scope.File) is { } clrTypeStatic)
             return BindClrCall(call, methodName.Text, clrTypeStatic, null, callSyntax.TypeArguments, scope, depth);
 
@@ -1986,6 +2271,14 @@ public sealed class KernBinder
         if (parameters.Length != arguments.Count)
             throw Error(site, $"Delegate '{target.Type}' expects {parameters.Length} argument(s), got {arguments.Count}.");
 
+        if (arguments.Any(argument => argument is ArgumentSyntax or LambdaSyntax) ||
+            parameters.Any(parameter => parameter.IsIn || parameter.IsOut || parameter.IsOptional || HasParamArray(parameter)))
+        {
+            var token = new Token { Kind = TokenKind.Identifier, Text = "Invoke", Position = site.Start };
+            var (_, result) = ExtractDelegateSignature(target.Type, token);
+            var shaped = ShapeCall(ImportClrCallParameters(invokeMethod, clrMap, token), arguments, scope, site, depth);
+            return new BoundDelegateInvoke(target, shaped.Arguments, result, site);
+        }
         var boundArgs = new BoundExpression[arguments.Count];
         for (var i = 0; i < arguments.Count; i++)
         {
@@ -2005,6 +2298,20 @@ public sealed class KernBinder
             throw Error(site, $"Delegate return type has unsupported type: {retReason}.");
 
         return new BoundDelegateInvoke(target, boundArgs, retType, site);
+    }
+
+    private IReadOnlyList<BoundRoutine> AccessibleConstructors(BoundAggregate type, BoundAggregate? owner,
+        BoundSpan site, bool baseInitializer)
+    {
+        var candidates = aggregateScopes[type].Constructors.Where(ctor => ctor.Visibility switch
+        {
+            MemberVisibility.Private => owner == type,
+            MemberVisibility.Protected => owner == type || (baseInitializer && IsSameOrDerived(owner, type)),
+            _ => true,
+        }).ToArray();
+        if (candidates.Length == 0)
+            throw Error(site, $"Type '{type.Name}' has no accessible constructor.");
+        return candidates;
     }
 
     private (ConstructorInfo? Constructor, BoundExpression[] Arguments) BindClrConstructor(Type clrType,
@@ -2028,6 +2335,17 @@ public sealed class KernBinder
             throw AssemblyReferences.DescribeLoadError(error, $"'{clrType.FullName}'", site.Start);
         }
 
+        if (arguments.Any(argument => argument is ArgumentSyntax or LambdaSyntax) ||
+            ctors.Any(ctor => ctor.GetParameters().Any(parameter => parameter.IsOptional || HasParamArray(parameter))))
+        {
+            var token = new Token { Kind = TokenKind.Identifier, Text = clrType.Name, Position = site.Start };
+            var accessible = ctors.Where(ctor => ctor.IsPublic || allowProtected && (ctor.IsFamily || ctor.IsFamilyOrAssembly)).ToArray();
+            var selected = SelectShapedCandidate(accessible,
+                ctor => ShapeCall(ImportClrCallParameters(ctor, clrMap, token), arguments, scope, site, depth),
+                scope, site, clrType.FullName!);
+            var shape = ShapeCall(ImportClrCallParameters(selected, clrMap, token), arguments, scope, site, depth);
+            return (selected, shape.Arguments);
+        }
         var arityMatches = ctors.Where(c =>
             c.GetParameters().Length == arguments.Count &&
             (c.IsPublic || (allowProtected && (c.IsFamily || c.IsFamilyOrAssembly)))).ToArray();
@@ -2088,17 +2406,21 @@ public sealed class KernBinder
         // 1. Check Kern interface methods.
         if (receiver.Type.Interface is { } contract)
         {
-            var ifaceMatches = contract.AllMethods.Where(m => m.Name == name.Text).ToList();
-            if (ifaceMatches.Count == 0 && contract.Methods.TryGetValue(name.Text, out var single))
-                ifaceMatches.Add(single);
-            if (ifaceMatches.Count > 0)
+            var choices = InterfaceHierarchy(receiver.Type)
+                .Where(current => current.Interface?.AllMethods.Any(method => method.Name == name.Text) == true)
+                .ToArray();
+            if (choices.Length > 1 && choices[0].Interface != contract)
+                throw Error(name, $"Ambiguous inherited interface method '{name.Text}'.");
+            if (choices.FirstOrDefault() is { Interface: { } declaring } view)
             {
-                var map = BuildTypeMap(contract.TypeParameters, receiver.Type.GenericArguments);
+                var ifaceMatches = declaring.AllMethods.Where(method => method.Name == name.Text).ToArray();
+                var map = BuildTypeMap(declaring.TypeParameters, view.GenericArguments);
                 var (selected, args, retType, inferredTypeArgs) = BindKernOverloadWithGenerics(
-                    ifaceMatches, call.Arguments, explicitTypeArgs, span, scope, depth, map, false, $"{contract.Name}.{name.Text}");
+                    ifaceMatches, call.Arguments, explicitTypeArgs, span, scope, depth, map, false, $"{declaring.Name}.{name.Text}");
                 if (receiver.Type.IsConst && !selected.IsConst)
-                    throw Error(name, $"Cannot call non-const method '{contract.Name}.{name.Text}' on const receiver '{receiver.Type}'.");
-                return new BoundCall(selected, receiver, args, span, retType, inferredTypeArgs);
+                    throw Error(name, $"Cannot call non-const method '{declaring.Name}.{name.Text}' on const receiver '{receiver.Type}'.");
+                var effective = view == receiver.Type ? receiver : new BoundConversion(receiver, view, ConversionKind.ReferenceCast, span);
+                return new BoundCall(selected, effective, args, span, retType, inferredTypeArgs);
             }
         }
 
@@ -2231,7 +2553,8 @@ public sealed class KernBinder
                 continue;
             foreach (var m in group)
             {
-                if (m.GetParameters().Length != expectedArity)
+                if (m.GetParameters().Length != expectedArity &&
+                    !m.GetParameters().Any(parameter => parameter.IsOptional || HasParamArray(parameter)))
                     continue;
                 if (explicitTypeArgs.Count > 0 && (!m.IsGenericMethod || m.GetGenericArguments().Length != explicitTypeArgs.Count))
                     continue;
@@ -2240,6 +2563,17 @@ public sealed class KernBinder
         }
         if (candidates is null || candidates.Count == 0)
             return false;
+
+        if (call.Arguments.Any(argument => argument is ArgumentSyntax or LambdaSyntax) ||
+            candidates.Any(method => method.GetParameters().Any(parameter => parameter.IsOptional || HasParamArray(parameter))))
+        {
+            var syntax = new ExpressionSyntax[] { new PreboundArgumentSyntax(name, receiver) }.Concat(call.Arguments).ToArray();
+            var chosen = SelectShapedCandidate(candidates, method =>
+                BindClrCallShape(method, syntax, name, scope, depth, null, explicitTypeArgs).Shape, scope, span, name.Text);
+            var (shape, returnType, typeArgs) = BindClrCallShape(chosen, syntax, name, scope, depth, null, explicitTypeArgs);
+            result = new BoundClrCall(chosen, chosen.DeclaringType!, null, shape.Arguments, returnType, span, TypeArguments: typeArgs);
+            return true;
+        }
 
         var allArgs = new BoundExpression[expectedArity];
         allArgs[0] = receiver;
@@ -2394,6 +2728,17 @@ public sealed class KernBinder
         IReadOnlyList<ExpressionSyntax> arguments, IReadOnlyList<KernType> explicitTypeArgs,
         BoundSpan span, RoutineScope scope, int depth, string name)
     {
+        if (arguments.Any(argument => argument is ArgumentSyntax or LambdaSyntax) || candidates.Any(candidate =>
+            candidate.Parameters.Any(parameter => parameter.DefaultValue is not null ||
+                parameter.ParameterModifier is ParameterModifier.Params or ParameterModifier.In or ParameterModifier.Out)))
+        {
+            var token = new Token { Kind = TokenKind.Identifier, Text = name, Position = span.Start };
+            var syntax = new ExpressionSyntax[] { new PreboundArgumentSyntax(token, receiver) }.Concat(arguments).ToArray();
+            var (routine, shaped, result, inferred) = BindShapedKernCall(candidates, syntax, explicitTypeArgs,
+                span, scope, depth, EmptyTypeMap, name);
+            return new BoundCall(routine, null, shaped, span, result, inferred);
+        }
+
         var allArgs = new List<BoundExpression>(1 + arguments.Count) { receiver };
         for (var i = 0; i < arguments.Count; i++)
             allArgs.Add(BindExpression(arguments[i], scope, depth + 1));
@@ -2481,7 +2826,7 @@ public sealed class KernBinder
         throw Error(name, $"Nullable value type '{receiver.Type}' has no method '{name.Text}'.");
     }
 
-    private List<BoundRoutine> CollectMethods(BoundAggregate type, string name, BoundAggregate? owner, Token? site = null)
+    private List<BoundRoutine> CollectMethods(BoundAggregate type, string name, BoundAggregate? owner, Token? site = null, bool staticOnly = false)
     {
         var result = new List<BoundRoutine>();
         for (var current = type; current is not null; current = current.BaseClass)
@@ -2490,6 +2835,8 @@ public sealed class KernBinder
             {
                 foreach (var m in group)
                 {
+                    if (m.IsStatic != staticOnly)
+                        continue;
                     if (m.Visibility == MemberVisibility.Private && current != owner)
                         continue;
                     if (m.Visibility == MemberVisibility.Protected && (owner is null || !IsSameOrDerived(owner, current)))
@@ -2567,6 +2914,11 @@ public sealed class KernBinder
             IReadOnlyList<KernType> explicitTypeArgs, BoundSpan site, RoutineScope scope, int depth,
             IReadOnlyDictionary<BoundTypeParameter, KernType> ownerMap, bool isConstructor, string targetName)
     {
+        if (arguments.Any(argument => argument is ArgumentSyntax or LambdaSyntax) ||
+            candidates.Any(candidate => candidate.Parameters.Any(parameter => parameter.DefaultValue is not null ||
+                parameter.ParameterModifier is ParameterModifier.Params or ParameterModifier.In or ParameterModifier.Out)))
+            return BindShapedKernCall(candidates, arguments, explicitTypeArgs, site, scope, depth, ownerMap, targetName);
+
         var arityMatches = candidates.Where(c => c.Parameters.Count == arguments.Count &&
             (explicitTypeArgs.Count == 0 || c.TypeParameters.Count == explicitTypeArgs.Count)).ToList();
 
@@ -2750,7 +3102,7 @@ public sealed class KernBinder
                 : BindingFlags.Instance | BindingFlags.NonPublic);
             candidates = type.GetMember(name, MemberTypes.Method, flags)
                 .OfType<MethodInfo>()
-                .Where(m => m.GetParameters().Length == call.Arguments.Count && IsClrMemberAccessible(m, type, scope.Routine.Owner))
+                .Where(m => IsClrMemberAccessible(m, type, scope.Routine.Owner))
                 .ToArray();
         }
         catch (Exception error) when (error is FileNotFoundException or FileLoadException or TypeLoadException)
@@ -2766,7 +3118,7 @@ public sealed class KernBinder
                 try
                 {
                     extra.AddRange(iface.GetMethods(BindingFlags.Public | BindingFlags.Instance)
-                        .Where(m => m.Name == name && m.GetParameters().Length == call.Arguments.Count));
+                        .Where(m => m.Name == name));
                 }
                 catch (Exception error) when (error is FileNotFoundException or FileLoadException or TypeLoadException)
                 {
@@ -2776,6 +3128,22 @@ public sealed class KernBinder
             candidates = extra.ToArray();
         }
 
+        if (call.Arguments.Any(argument => argument is ArgumentSyntax or LambdaSyntax) ||
+            (!candidates.Any(method => method.GetParameters().Length == call.Arguments.Count &&
+                !method.GetParameters().Any(HasParamArray)) &&
+                candidates.Any(method => method.GetParameters().Any(parameter => parameter.IsOptional || HasParamArray(parameter)))))
+        {
+            var callSpan = BoundSpan.From(call.Token);
+            var selected = SelectShapedCandidate(candidates, method =>
+                BindClrCallShape(method, call.Arguments, call.Token, scope, depth, clrMap, explicitTypeArgs).Shape,
+                scope, callSpan, $"{type.FullName}.{name}");
+            var (shape, returnType, typeArguments) = BindClrCallShape(selected, call.Arguments, call.Token, scope, depth, clrMap, explicitTypeArgs);
+            if (receiver is { Type.IsConst: true } && !IsClrMethodConst(selected))
+                throw Error(call.Token, $"Cannot call non-const method '{type.FullName}.{name}' on const receiver '{receiver.Type}'.");
+            return new BoundClrCall(selected, type, receiver, shape.Arguments, returnType, callSpan, TypeArguments: typeArguments);
+        }
+
+        candidates = candidates.Where(method => method.GetParameters().Length == call.Arguments.Count).ToArray();
         var boundArgs = BindClrCallArguments(call.Arguments, candidates, clrMap, scope, depth);
         var (method, result, converted, usedTypeArgs) = BindClrMethodOverload(type, name, boundArgs, null, call.Token,
             instance: receiver is not null, owner: scope.Routine.Owner, prefiltered: candidates, clrMap: clrMap, explicitTypeArgs: explicitTypeArgs);
@@ -2899,7 +3267,7 @@ public sealed class KernBinder
         return (best, bestResult, bestConverted!, bestTypeArgs);
     }
 
-    private static bool TryInferClrMethodTypeArgs(MethodInfo methodDef, BoundExpression[] arguments,
+    private bool TryInferClrMethodTypeArgs(MethodInfo methodDef, BoundExpression[] arguments,
         Dictionary<Type, KernType>? baseMap, out Dictionary<Type, KernType> methodMap, out KernType[] typeArgs)
     {
         methodMap = baseMap is null ? new Dictionary<Type, KernType>() : new Dictionary<Type, KernType>(baseMap);
@@ -2929,7 +3297,7 @@ public sealed class KernBinder
         return true;
     }
 
-    private static bool TryInferClrTypeArgs(Type pattern, KernType actual, Dictionary<int, KernType> inferred)
+    private bool TryInferClrTypeArgs(Type pattern, KernType actual, Dictionary<int, KernType> inferred)
     {
         if (pattern.IsByRef && pattern.GetElementType() is { } byRefInner)
             return TryInferClrTypeArgs(byRefInner, actual.IsByRef ? actual.WithoutByRef : actual, inferred);
@@ -2969,6 +3337,15 @@ public sealed class KernBinder
                 for (var i = 0; i < patArgs.Length; i++)
                     ok &= TryInferClrTypeArgs(patArgs[i], actual.GenericArguments[i], inferred);
                 return ok;
+            }
+            if (actual.ArrayRank == 1 && patDef.FullName == "System.Collections.Generic.IEnumerable`1")
+                return TryInferClrTypeArgs(patArgs[0], actual.ElementType, inferred);
+            if (actual.ClrType is { } source)
+            {
+                var map = actual.IsGenericInstance ? BuildClrGenericMap(source, actual.GenericArguments) : null;
+                var matches = source.GetInterfaces().Where(contract => SameClrTypeOrCore(contract, patDef)).ToArray();
+                if (matches.Length == 1 && TryImportClrTypeWithMap(matches[0], false, false, map, out var converted, out _))
+                    return TryInferClrTypeArgs(pattern, converted, inferred);
             }
         }
         return false;
@@ -3069,34 +3446,64 @@ public sealed class KernBinder
                 var placeExpr = BindExpression(refExpr.Operand, scope, depth + 1, expectedType: expectedType?.WithoutByRef.AsByRef);
                 if (placeExpr is not BoundPlace place)
                     throw Error(refExpr.Keyword, "'ref' requires a variable, field, or array element.");
+                if (place is BoundVariablePlace { Variable.IsReadOnlyBinding: true, Type.IsByRef: false } &&
+                    expectedType is not { IsConst: true })
+                    throw Error(refExpr.Keyword, "Cannot take a mutable reference to a const variable.");
                 if (place is BoundVariablePlace { Variable: var v } && v.IsParameter && !v.Type.IsByRef)
                     throw Error(refExpr.Keyword, $"Cannot take mutable ref to parameter '{v.Name}'.");
-                if (place.Type.IsConst || (place is BoundFieldPlace fp && fp.Receiver.Type.IsConst) ||
+                if (expectedType is not { IsConst: true } &&
+                    (place.Type.IsConst || (place is BoundFieldPlace fp && fp.Receiver.Type.IsConst) ||
                     (place is BoundClrFieldPlace cfp && cfp.Receiver is { Type.IsConst: true }) ||
-                    (place is BoundIndex idx && idx.Receiver.Type.IsConst))
+                    (place is BoundIndex idx && idx.Receiver.Type.IsConst)))
                     throw Error(refExpr.Keyword, $"Cannot take mutable ref to const access path '{place.Type}'.");
+                if (place is BoundFieldPlace { Field.IsInitOnly: true } or BoundStaticFieldPlace { Field.IsInitOnly: true })
+                    throw Error(refExpr.Keyword, "Cannot take ref to a const field.");
                 if (place is BoundClrFieldPlace readonlyClr && (readonlyClr.Field.IsInitOnly || readonlyClr.Field.IsLiteral))
                     throw Error(refExpr.Keyword, $"Cannot take mutable ref to read-only field '{readonlyClr.Field.Name}'.");
-                if (place is ClrSetter)
+                if (place is ClrSetter or BoundPropertyPlace)
                     throw Error(refExpr.Keyword, "Cannot take ref to a CLR property.");
-                return new BoundRef(place, span);
+                return new BoundRef(place, span, expectedType is { IsConst: true } ? place.Type.AsForcedConst.AsByRef : null);
             }
             case FieldAccessSyntax field:
                 if (expectedType is { IsDelegate: true } fieldDelType)
                 {
                     var recv = BindExpression(field.Receiver, scope, depth + 1);
-                    return BindDelegateFromMember(recv, field.Field, fieldDelType, scope, span);
+                    return BindDelegateFromMember(recv, field.Field, fieldDelType, scope, span, field.TypeArguments);
                 }
-                return BindMember(BindExpression(field.Receiver, scope, depth + 1), field.Field, scope.Routine.Owner, scope.File);
+                if (field.TypeArguments is { Count: > 0 })
+                    throw Error(field.Field, $"Unexpected generic member '{field.Field.Text}'.");
+                return BindFieldAccess(field, scope, depth);
             case IndexSyntax index:
                 return BindIndex(index, scope, depth);
             case NewArraySyntax array:
             {
-                var type = ResolveTypeName(array.Element, array.TypeArguments, scope.File).WithArrayDepth(array.ArrayDepth);
+                var element = ResolveTypeName(array.Element, array.TypeArguments, scope.File);
+                var shape = array.Ranks.Count == 0 ? Enumerable.Repeat(1, array.ArrayDepth) :
+                    array.Ranks.Skip(1).Reverse().Append(array.Ranks[0]);
+                var type = element.WithArrayLayers(shape.Select(rank => new ArrayLayerSyntax(rank, false)).ToArray());
+                if (type.HasExtendedArrayShape)
+                {
+                    return new BoundNewRectangularArray(type, array.Lengths.Select(length =>
+                        BindArrayInteger(length, scope, depth, "length")).ToArray(), span);
+                }
                 if (type.ElementType.IsByRef || type.ElementType.IsByRefLike)
                     throw Error(token, $"Ref or byref-like type '{type.ElementType}' cannot be used as an array element.");
                 return new BoundNewArray(type, BindArrayInteger(array.Length, scope, depth, "length"), span);
             }
+            case PreboundArgumentSyntax argument:
+                return argument.Value;
+            case LambdaSyntax lambda:
+                return BindLambda(lambda, scope, depth, expectedType);
+            case TupleSyntax tuple:
+                return BindTuple(tuple, scope, depth, expectedType);
+            case RangeSyntax range:
+                return BindRange(range, scope, depth);
+            case TrySyntax guarded:
+                return BindTry(guarded, scope, expectedType);
+            case IsPatternSyntax pattern:
+                return BindTypeTest(pattern, scope, depth);
+            case MatchSyntax match:
+                return BindMatch(match, scope, depth, expectedType);
             case AtomSyntax:
                 return BindLiteral(token, span, expectedType);
             case CastSyntax cast:
@@ -3119,7 +3526,7 @@ public sealed class KernBinder
     {
         if (!name.IsQualified)
         {
-            if (scope.Names.Find(name.First.Text) is { } localVar)
+            if (rawTypeArgs is null && scope.Names.Find(name.First.Text) is { } localVar)
             {
                 var existing = new BoundVariablePlace(localVar, span);
                 if (existing.Type == delegateType || IsAssignable(delegateType, existing.Type))
@@ -3155,8 +3562,9 @@ public sealed class KernBinder
 
         if (FindClrTypeWithImports(receiverQName, scope.File) is { } clrType)
         {
-            var clrMethod = MatchClrMethodToDelegate(clrType, memberName, delegateType, isStatic: true, scope.Routine.Owner);
-            return new BoundDelegateCreate(null, clrMethod, null, delegateType, span);
+            var arguments = ResolveOptionalTypeArguments(rawTypeArgs, scope.File);
+            var clrMethod = MatchClrMethodToDelegate(clrType, memberName, delegateType, isStatic: true, scope.Routine.Owner, arguments, null);
+            return new BoundDelegateCreate(null, clrMethod, null, delegateType, span, arguments);
         }
 
         throw Error(name.First, $"Cannot bind '{name}' as delegate '{delegateType}'.");
@@ -3178,10 +3586,12 @@ public sealed class KernBinder
             }
         }
         var clrType = ClrReceiverType(receiver.Type, memberName);
-        var clrMethod = MatchClrMethodToDelegate(clrType, memberName, delegateType, isStatic: false, scope.Routine.Owner);
+        var arguments = ResolveOptionalTypeArguments(rawTypeArgs, scope.File);
+        var ownerMap = receiver.Type.IsGenericInstance ? BuildClrGenericMap(clrType, receiver.Type.GenericArguments) : null;
+        var clrMethod = MatchClrMethodToDelegate(clrType, memberName, delegateType, isStatic: false, scope.Routine.Owner, arguments, ownerMap);
         if (receiver.Type.IsConst && !IsClrMethodConst(clrMethod))
             throw Error(memberName, $"Cannot create delegate from non-const method '{memberName.Text}' on const receiver '{receiver.Type}'.");
-        return new BoundDelegateCreate(null, clrMethod, receiver, delegateType, span);
+        return new BoundDelegateCreate(null, clrMethod, receiver, delegateType, span, arguments);
     }
 
     private (BoundRoutine Routine, IReadOnlyList<KernType>? TypeArgs) MatchRoutineToDelegate(
@@ -3192,14 +3602,12 @@ public sealed class KernBinder
         IReadOnlyList<KernType>? matchTypeArgs = null;
         foreach (var candidate in candidates)
         {
-            if (candidate.Parameters.Count != delParams.Length)
+            if (candidate.Parameters.Count != delParams.Length || candidate.TypeParameters.Count != explicitTypeArgs.Count)
                 continue;
             var map = EmptyTypeMap;
             IReadOnlyList<KernType>? typeArgs = null;
             if (candidate.TypeParameters.Count > 0)
             {
-                if (explicitTypeArgs.Count != candidate.TypeParameters.Count)
-                    continue;
                 map = BuildTypeMap(candidate.TypeParameters, explicitTypeArgs);
                 typeArgs = explicitTypeArgs;
             }
@@ -3218,7 +3626,8 @@ public sealed class KernBinder
         return (match, matchTypeArgs);
     }
 
-    private MethodInfo MatchClrMethodToDelegate(Type type, Token name, KernType delegateType, bool isStatic, BoundAggregate? owner)
+    private MethodInfo MatchClrMethodToDelegate(Type type, Token name, KernType delegateType, bool isStatic,
+        BoundAggregate? owner, IReadOnlyList<KernType> arguments, Dictionary<Type, KernType>? ownerMap)
     {
         var (delParams, delRet) = ExtractDelegateSignature(delegateType, name);
         var flags = BindingFlags.Public | (isStatic ? BindingFlags.Static | BindingFlags.FlattenHierarchy : BindingFlags.Instance | BindingFlags.NonPublic);
@@ -3226,9 +3635,17 @@ public sealed class KernBinder
         foreach (var member in type.GetMember(name.Text, MemberTypes.Method, flags))
         {
             var method = (MethodInfo)member;
-            if (!IsClrMemberAccessible(method, type, owner) || method.IsGenericMethod)
+            if (!IsClrMemberAccessible(method, type, owner) || method.GetGenericArguments().Length != arguments.Count)
                 continue;
-            if (!TryImportClrMethodSignature(method, name.Position, out var pTypes, out var ret))
+            var map = ownerMap;
+            if (arguments.Count > 0)
+            {
+                map = ownerMap is null ? [] : new Dictionary<Type, KernType>(ownerMap);
+                var generic = method.GetGenericArguments();
+                for (var i = 0; i < arguments.Count; i++)
+                    map[generic[i]] = arguments[i];
+            }
+            if (!TryImportClrMethodSignature(method, name.Position, out var pTypes, out var ret, out _, map))
                 continue;
             if (pTypes.Length != delParams.Length || ret != delRet)
                 continue;
@@ -3244,6 +3661,8 @@ public sealed class KernBinder
         }
         if (match is null)
             throw Error(name, $"Method '{type.FullName}.{name.Text}' signature does not match delegate '{delegateType}'.");
+        if (arguments.Count > 0)
+            ValidateClrMethodTypeConstraints(match, arguments.ToArray(), name);
         return match;
     }
 
@@ -3337,9 +3756,15 @@ public sealed class KernBinder
         var span = BoundSpan.From(token);
         var numericHint = expectedType is { IsNumeric: true } ? expectedType : null;
         if (token.Text == "-" && unary.Operand is AtomSyntax { Token.Kind: TokenKind.LiteralNumber } number &&
-            ulong.TryParse(number.Token.Text, NumberStyles.None, CultureInfo.InvariantCulture, out var magnitude))
+            ReadNumericParts(number.Token.Text) is { } signedParts &&
+            TryReadMagnitude(signedParts, out var magnitude))
         {
-            var target = numericHint?.Primitive ?? PrimitiveTypeCode.Int64;
+            var target = signedParts.Suffix switch
+            {
+                "u" => PrimitiveTypeCode.UInt64,
+                "i64" => PrimitiveTypeCode.Int64,
+                _ => numericHint?.Primitive ?? PrimitiveTypeCode.Int64,
+            };
             switch (target)
             {
                 case PrimitiveTypeCode.SByte when magnitude == 128UL:
@@ -3356,12 +3781,22 @@ public sealed class KernBinder
         }
 
         var operand = BindExpression(unary.Operand, scope, depth + 1, expectedType: numericHint);
+        if (TryBindDeclaredOperator(token, operand) is { } overloaded)
+            return overloaded;
         if (token.Text == "!")
         {
             if (operand.Type != KernType.Boolean)
                 throw Error(token, "Operator '!' requires a Boolean operand.");
             return new BoundLogicalNot(operand, span);
         }
+        if (token.Text == "~")
+        {
+            if (!operand.Type.IsInteger)
+                throw Error(token, "Operator '~' requires an integer operand.");
+            return new BoundBitwiseNot(operand, span);
+        }
+        if (IsDecimal(operand.Type))
+            return token.Text == "-" ? BindDecimalOperator("op_UnaryNegation", token, operand) : operand;
         if (!operand.Type.IsNumeric)
             throw Error(token, $"Operator '{token.Text}' requires a numeric operand.");
         if (token.Text == "-" && operand.Type.IsUnsignedInteger)
@@ -3380,8 +3815,14 @@ public sealed class KernBinder
             var leftBool = BindExpression(binary.Left, scope, depth + 1);
             var (lt, lf) = ExtractNullNarrowing(binary.Left, scope);
             var saved = new HashSet<BoundVariable>(scope.NarrowedNonNull);
+            var previouslyUnassigned = new HashSet<BoundVariable>(scope.Unassigned);
+            var names = scope.Names;
+            if (token.Text == "&&")
+                scope.Names = WithTruePatternBindings(names, leftBool);
             scope.NarrowedNonNull.UnionWith(token.Text == "&&" ? lt : lf);
             var rightBool = BindExpression(binary.Right, scope, depth + 1);
+            scope.Names = names;
+            scope.Unassigned.UnionWith(previouslyUnassigned);
             scope.NarrowedNonNull = saved;
             if (leftBool.Type != KernType.Boolean || rightBool.Type != KernType.Boolean)
                 throw Error(token, $"Operator '{token.Text}' requires two Boolean operands.");
@@ -3421,6 +3862,11 @@ public sealed class KernBinder
             if (rightEq.Type.NonNullable.IsInteger && IsNumericLiteral(binary.Left) && leftEq.Type != rightEq.Type)
                 leftEq = BindExpression(binary.Left, scope, depth + 1, expectedType: rightEq.Type.NonNullable);
 
+            if (TryBindDeclaredOperator(token, leftEq, rightEq) is { } overloaded)
+                return overloaded;
+            if (IsDecimal(leftEq.Type) && leftEq.Type == rightEq.Type)
+                return BindDecimalOperator(equal ? "op_Equality" : "op_Inequality", token, leftEq, rightEq);
+
             var eqSame = leftEq.Type.WithoutConst == rightEq.Type.WithoutConst;
             var eqSameBase = leftEq.Type.NonNullable.WithoutConst == rightEq.Type.NonNullable.WithoutConst &&
                 (leftEq.Type.IsNullable || rightEq.Type.IsNullable);
@@ -3447,7 +3893,48 @@ public sealed class KernBinder
         }
 
         var left = BindExpression(binary.Left, scope, depth + 1, expectedType: numericHint);
-        var right = BindExpression(binary.Right, scope, depth + 1, expectedType: numericHint);
+        var operandHint = token.Text is "<<" or ">>" ? new KernType(PrimitiveTypeCode.Int32)
+            : numericHint ?? (token.Text is "&" or "|" or "^" && left.Type.IsInteger && IsNumericLiteral(binary.Right) ? left.Type : null);
+        var right = BindExpression(binary.Right, scope, depth + 1, expectedType: operandHint);
+        if (numericHint is null && token.Text is "&" or "|" or "^" &&
+            right.Type.IsInteger && left.Type != right.Type && IsNumericLiteral(binary.Left))
+            left = BindExpression(binary.Left, scope, depth + 1, expectedType: right.Type);
+        return BindBinaryOperands(token, left, right);
+    }
+
+    private BoundExpression BindBinaryOperands(Token token, BoundExpression left, BoundExpression right)
+    {
+        var span = BoundSpan.From(token);
+        if (TryBindDeclaredOperator(token, left, right) is { } overloaded)
+            return overloaded;
+        var bitwise = token.Text switch
+        {
+            "&" => BoundBinaryOperator.BitwiseAnd,
+            "|" => BoundBinaryOperator.BitwiseOr,
+            "^" => BoundBinaryOperator.BitwiseXor,
+            "<<" => BoundBinaryOperator.ShiftLeft,
+            ">>" => BoundBinaryOperator.ShiftRight,
+            _ => (BoundBinaryOperator?)null,
+        };
+        if (bitwise is { } operation)
+        {
+            var shift = operation is BoundBinaryOperator.ShiftLeft or BoundBinaryOperator.ShiftRight;
+            if (!left.Type.IsInteger || (shift ? right.Type.Primitive != PrimitiveTypeCode.Int32 : left.Type != right.Type))
+                throw Error(token, shift ? "A shift requires an integer and an Int32 count."
+                    : $"Operator '{token.Text}' requires matching integer types.");
+            return new BoundBinary(left, operation, right, left.Type, span);
+        }
+        if (IsDecimal(left.Type) && right.Type == left.Type)
+        {
+            var name = token.Text switch
+            {
+                "+" => "op_Addition", "-" => "op_Subtraction", "*" => "op_Multiply",
+                "/" => "op_Division", "%" => "op_Modulus",
+                "<" => "op_LessThan", "<=" => "op_LessThanOrEqual", ">" => "op_GreaterThan", ">=" => "op_GreaterThanOrEqual",
+                _ => throw Error(token, $"Unsupported Decimal operator '{token.Text}'."),
+            };
+            return BindDecimalOperator(name, token, left, right);
+        }
         var sameType = left.Type == right.Type;
         var numeric = sameType && left.Type.IsNumeric;
         var chars = sameType && left.Type.Primitive == PrimitiveTypeCode.Char && !left.Type.IsNullable && left.Type.ArrayDepth == 0;
@@ -3488,6 +3975,8 @@ public sealed class KernBinder
             return PrimitiveTypeCode.String;
         if (value.IsReferenceType || value.IsNullableValueType)
             return PrimitiveTypeCode.Object;
+        if (value.ClrType is not null)
+            return PrimitiveTypeCode.Object;
         throw Error(site, $"Kern type '{value}' cannot be passed as a .NET argument.");
     }
 
@@ -3509,14 +3998,16 @@ public sealed class KernBinder
 
     private static void RejectByRefOrByRefLikeTypeArg(KernType type, Token site)
     {
-        if (type.IsByRef || type.IsByRefLike)
+        if (type.IsRange || type.IsByRef || type.IsByRefLike)
             throw Error(site, $"Ref or byref-like type '{type}' cannot be used as a generic type argument.");
     }
 
     private KernType ResolveType(TypeSyntax type, FileContext file, bool allowRefAndByRefLike = false)
     {
         KernType result;
-        if (type.IsFunctionType)
+        if (type.TupleElements is { } tuple)
+            result = TupleType(tuple.Select(element => ResolveType(element, file)).ToArray(), type.Name.First);
+        else if (type.IsFunctionType)
         {
             var fnParams = type.FunctionParameters!;
             var isAction = type.FunctionReturn is null;
@@ -3538,19 +4029,16 @@ public sealed class KernBinder
                 RejectByRefOrByRefLikeTypeArg(genArgs[^1], type.FunctionReturn.Value.Name.First);
             }
             result = new KernType(default, clrType: delType, genericArguments: genArgs.Length > 0 ? genArgs : null);
-            if (type.IsNullable)
-                result = result.AsNullable;
-            if (type.IsConst)
-                result = result.AsConst;
-            return result;
         }
-
-        result = ResolveTypeName(type.Name, type.TypeArguments, file);
+        else
+            result = ResolveTypeName(type.Name, type.TypeArguments, file);
         if (type.ArrayDepth > 0)
         {
             if (result.IsByRef || result.IsByRefLike)
                 throw Error(type.Name.First, $"Ref or byref-like type '{result}' cannot be used as an array element.");
-            result = result.WithArrayDepth(type.ArrayDepth, type.IsNullable, type.ElementIsNullable);
+            result = type.ArrayLayers is { } layers
+                ? result.WithNullability(type.ElementIsNullable).WithArrayLayers(layers)
+                : result.WithArrayDepth(type.ArrayDepth, type.IsNullable, type.ElementIsNullable);
         }
         else if (type.IsNullable)
         {
@@ -3559,7 +4047,7 @@ public sealed class KernBinder
             result = result.AsNullable;
         }
         if (type.IsConst)
-            result = result.AsConst;
+            result = type.IsByRef ? result.AsForcedConst : result.AsConst;
         if (type.IsByRef)
             result = result.AsByRef;
 
@@ -3832,6 +4320,7 @@ public sealed class KernBinder
             assembliesToScan.Add(typeof(object).Assembly);
             assembliesToScan.Add(typeof(Console).Assembly);
             assembliesToScan.Add(typeof(List<>).Assembly);
+            assembliesToScan.Add(typeof(Enumerable).Assembly);
         }
         foreach (var assembly in assembliesToScan)
         {
@@ -3974,6 +4463,7 @@ public sealed class KernBinder
                 return false;
             }
 
+            returnType = NullableMetadata.ApplyArrayLayers(returnType, method.ReturnParameter);
             var parameters = method.GetParameters();
             paramTypes = new KernType[parameters.Length];
             for (var i = 0; i < parameters.Length; i++)
@@ -3990,6 +4480,7 @@ public sealed class KernBinder
                     reason = $"parameter '{p.Name}': {pReason}";
                     return false;
                 }
+                paramTypes[i] = NullableMetadata.ApplyArrayLayers(paramTypes[i], p);
             }
             return true;
         }
@@ -4038,21 +4529,12 @@ public sealed class KernBinder
 
         if (type.IsArray)
         {
-            if (type.GetArrayRank() != 1 || !type.Name.EndsWith("[]", StringComparison.Ordinal))
-            {
-                reason = "only single-dimensional SZ arrays are supported";
+            var element = type.GetElementType()!;
+            if (!TryImportClrTypeWithMap(element, elementIsNullable && !element.IsValueType && !element.IsArray, elementIsNullable && element.IsArray, clrMap,
+                    out var importedElement, out reason))
                 return false;
-            }
-            var depth = 0;
-            var element = type;
-            while (element.IsArray && element.GetElementType() is { } inner)
-            {
-                depth++;
-                element = inner;
-            }
-            if (!TryImportClrTypeWithMap(element, elementIsNullable, false, clrMap, out var importedElement, out reason))
-                return false;
-            result = importedElement.WithArrayDepth(depth, isNullable, importedElement.IsNullable);
+            result = importedElement.LeafType.WithArrayLayers(importedElement.GetArrayLayers()
+                .Append(new ArrayLayerSyntax(type.GetArrayRank(), isNullable)).ToArray());
             return true;
         }
 
@@ -4163,7 +4645,10 @@ public sealed class KernBinder
 
         // ByRef exact match (ignoring const weakening).
         if (expected.IsByRef || actual.IsByRef)
-            return expected.IsByRef && actual.IsByRef && expected.WithoutByRef.WithoutConst == actual.WithoutByRef.WithoutConst;
+            return expected.IsByRef && actual.IsByRef && (expected.IsConst || !actual.IsConst) &&
+                expected.WithoutByRef.WithoutConst == actual.WithoutByRef.WithoutConst;
+        if (actual.IsRange || expected.IsRange)
+            return false;
 
         // Implicit widening T -> const T
         if (expected.IsConst && !actual.IsConst && IsAssignable(expected.WithoutConst, actual))
@@ -4193,12 +4678,28 @@ public sealed class KernBinder
 
         if (exp.Aggregate is { IsStruct: false } target && IsSameOrDerived(act.Aggregate, target))
             return true;
-        if (exp.Interface is { } contract && Implements(act.Aggregate, contract))
-            return true;
+        if (exp.Interface is not null)
+        {
+            if (CanAssignInterface(exp, act))
+                return true;
+            for (var current = act.Aggregate; current is not null; current = current.BaseClass)
+            {
+                var map = current == act.Aggregate ? BuildTypeMap(current.TypeParameters, act.GenericArguments) : EmptyTypeMap;
+                if (current.InterfaceTypes.Any(candidate => CanAssignInterface(exp, candidate.Substitute(map))))
+                    return true;
+            }
+        }
         if (exp.Primitive == PrimitiveTypeCode.Object && exp.ArrayDepth == 0)
             return true;
         if (exp.ClrType is { } clrTarget && exp.ArrayDepth == 0)
         {
+            if (act.ArrayRank == 1 && act.ArrayDepth > 0)
+            {
+                if (clrTarget.FullName == "System.Collections.IEnumerable")
+                    return true;
+                if (clrTarget.FullName == "System.Collections.Generic.IEnumerable`1" && exp.GenericArguments.Count == 1)
+                    return CompatibleVariantArgument(exp.GenericArguments[0], act.ElementType, Variance.Out);
+            }
             if (act.Aggregate is { } kernAgg)
             {
                 if (clrTarget.IsInterface)
@@ -4208,6 +4709,13 @@ public sealed class KernBinder
             }
             if (act.ClrType is { } clrAct && act.ArrayDepth == 0)
             {
+                if (KernType.SameClrType(clrTarget, clrAct) && exp.IsGenericInstance && act.IsGenericInstance)
+                {
+                    var slots = clrTarget.GetGenericArguments();
+                    return slots.Length == exp.GenericArguments.Count && slots.Length == act.GenericArguments.Count &&
+                        slots.Select((slot, i) => CompatibleVariantArgument(exp.GenericArguments[i], act.GenericArguments[i],
+                            ClrVariance(slot))).All(static value => value);
+                }
                 if (clrTarget.IsInterface)
                     return ImplementsClrInterface(clrAct, clrTarget);
                 return IsSameOrDerivedClr(clrAct, clrTarget);
@@ -4291,16 +4799,6 @@ public sealed class KernBinder
         return actual;
     }
 
-    private static bool Implements(BoundAggregate? type, BoundInterface contract)
-    {
-        for (; type is not null; type = type.BaseClass)
-        {
-            if (type.Interfaces.Contains(contract))
-                return true;
-        }
-        return false;
-    }
-
     private static bool ImplementsClrInterface(BoundAggregate? type, Type clrInterface)
     {
         for (; type is not null; type = type.BaseClass)
@@ -4373,9 +4871,23 @@ public sealed class KernBinder
                 return new BoundInteger(text[1] == '\\' ? DecodeEscape(text[2]) : text[1], new KernType(PrimitiveTypeCode.Char), span);
             case TokenKind.LiteralNumber:
             {
-                var target = expectedType?.NonNullable;
-                var isFloatLiteral = text.Contains('.') || text.Contains('e') || text.Contains('E');
-                if (!isFloatLiteral && ulong.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out var unsignedValue))
+                var parts = ReadNumericParts(text);
+                var target = parts.Suffix switch
+                {
+                    "u" => new KernType(PrimitiveTypeCode.UInt64),
+                    "i64" => new KernType(PrimitiveTypeCode.Int64),
+                    "f" => new KernType(PrimitiveTypeCode.Single),
+                    "d" => new KernType(PrimitiveTypeCode.Double),
+                    _ => expectedType?.NonNullable,
+                };
+                if (parts.Suffix == "m")
+                {
+                    if (!decimal.TryParse(parts.Digits, NumberStyles.Float, CultureInfo.InvariantCulture, out var money))
+                        throw Error(literal, $"Numeric literal '{text}' is out of range for Decimal.");
+                    return new BoundDecimal(money, span);
+                }
+                var isFloatLiteral = parts.IsFloating;
+                if (!isFloatLiteral && TryReadMagnitude(parts, out var unsignedValue))
                 {
                     var code = target is { IsInteger: true } ? target.Value.Primitive : PrimitiveTypeCode.Int64;
                     var inRange = code switch
@@ -4398,11 +4910,11 @@ public sealed class KernBinder
                 {
                     if (target is { Primitive: PrimitiveTypeCode.Single })
                     {
-                        if (float.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var single) && float.IsFinite(single))
+                        if (float.TryParse(parts.Digits, NumberStyles.Float, CultureInfo.InvariantCulture, out var single) && float.IsFinite(single))
                             return new BoundReal(single, new KernType(PrimitiveTypeCode.Single), span);
                         throw Error(literal, $"Numeric literal '{text}' is out of range for Single.");
                     }
-                    if (double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var real) && double.IsFinite(real))
+                    if (double.TryParse(parts.Digits, NumberStyles.Float, CultureInfo.InvariantCulture, out var real) && double.IsFinite(real))
                         return new BoundReal(real, new KernType(PrimitiveTypeCode.Double), span);
                 }
                 throw Error(literal, $"Numeric literal '{text}' is out of range.");
@@ -4450,7 +4962,7 @@ public sealed class KernBinder
     }
 
     private sealed record ClrSetter(MethodInfo Method, Type ReceiverType, BoundExpression? Receiver, BoundExpression? Index,
-        KernType Type, BoundSpan Span) : BoundPlace(Type, Span);
+        KernType Type, BoundSpan Span, MethodInfo? Getter) : BoundPlace(Type, Span);
 
     private sealed record ImportEntry(string FullName, string PrefixName, bool HasAlias, Token Site);
 
@@ -4474,9 +4986,11 @@ public sealed class KernBinder
                 var list = new List<BoundRoutine>();
                 foreach (var g in FunctionGroups.Values) list.AddRange(g);
                 foreach (var g in ExtensionGroups.Values) list.AddRange(g);
+                list.AddRange(Lambdas);
                 return list;
             }
         }
+        public List<BoundRoutine> Lambdas { get; } = [];
         public Dictionary<string, BoundAggregate> Aggregates { get; } = new(StringComparer.Ordinal);
         public Dictionary<string, BoundEnum> Enums { get; } = new(StringComparer.Ordinal);
         public Dictionary<string, BoundInterface> Interfaces { get; } = new(StringComparer.Ordinal);
@@ -4540,6 +5054,11 @@ public sealed class KernBinder
         public bool SelfAvailable { get; set; }
         public int LoopDepth { get; set; }
         public int DeferDepth { get; set; }
+        public bool InCatch { get; set; }
+        public RoutineScope? LambdaParent { get; init; }
+        public bool InferLambdaResult { get; set; }
+        public HashSet<BoundVariable> Captures { get; } = [];
+        public HashSet<BoundVariable> Unassigned { get; set; } = [];
         public NameScope Names { get; set; } = new(null);
         public List<BoundVariable> Locals { get; } = [];
         public HashSet<BoundVariable> NarrowedNonNull { get; set; } = [];

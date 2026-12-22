@@ -2,14 +2,14 @@ import System.Collections.Generic
 
 class Box<T> {
     public value: T
-    init(value: T) { self.value = value }
+    internal Box(value: T) { self.value = value }
     public fn get(): T { return self.value }
 }
 
 struct Pair<T, U> {
     public first: T
     public second: U
-    init(first: T, second: U) {
+    internal Pair(first: T, second: U) {
         self.first = first
         self.second = second
     }
@@ -25,22 +25,22 @@ class IntProducer: IProducer<i32> {
 
 class RefBox<T> where T: class {
     public item: T
-    init(item: T) { self.item = item }
+    internal RefBox(item: T) { self.item = item }
 }
 
 class ValBox<T> where T: struct {
     public item: T
-    init(item: T) { self.item = item }
+    internal ValBox(item: T) { self.item = item }
 }
 
 class Creator<T> where T: new {
     public item: T
-    init() { self.item = new T() }
+    internal Creator() { self.item = new T() }
 }
 
 class Defaultable {
     public value: i32
-    init() { self.value = 55 }
+    public Defaultable() { self.value = 55 }
 }
 
 fn identity<T>(value: T): T { return value }

@@ -33,6 +33,36 @@ internal static class NullableMetadata
     public static bool IsArrayElementNullable(PropertyInfo property) =>
         IsArrayElementNullable(property.PropertyType, property.CustomAttributes, property);
 
+    internal static KernType ApplyArrayLayers(KernType type, ParameterInfo parameter) =>
+        ApplyArrayLayers(type, parameter.ParameterType, parameter.CustomAttributes, parameter.Member);
+
+    internal static KernType ApplyArrayLayers(KernType type, FieldInfo field) =>
+        ApplyArrayLayers(type, field.FieldType, field.CustomAttributes, field);
+
+    internal static KernType ApplyArrayLayers(KernType type, PropertyInfo property) =>
+        ApplyArrayLayers(type, property.PropertyType, property.CustomAttributes, property);
+
+    private static KernType ApplyArrayLayers(KernType type, Type runtimeType,
+        IEnumerable<CustomAttributeData> attributes, MemberInfo context)
+    {
+        if (type.ArrayDepth == 0)
+            return type;
+        if (runtimeType.IsByRef)
+            runtimeType = runtimeType.GetElementType()!;
+        var dimensions = new List<ArrayLayerSyntax>();
+        var index = 0;
+        while (runtimeType.IsArray)
+        {
+            dimensions.Add(new ArrayLayerSyntax(runtimeType.GetArrayRank(), ReadFlag(attributes, context, index++) != 1));
+            runtimeType = runtimeType.GetElementType()!;
+        }
+        if (dimensions.Count != type.ArrayDepth)
+            return type;
+        dimensions.Reverse();
+        var result = type.LeafType.WithArrayLayers(dimensions);
+        return type.IsByRef ? result.AsByRef : result;
+    }
+
     public static bool IsNullableValueType(Type type) =>
         type.IsValueType && type.IsGenericType && type.GetGenericTypeDefinition().FullName == "System.Nullable`1";
 

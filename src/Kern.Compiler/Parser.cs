@@ -4,18 +4,19 @@ public abstract class Parser(ITokenStream tokens)
 {
     private readonly List<Token> replay = [];
     private int replayIndex;
-    private readonly Stack<int> marks = [];
+    private readonly Stack<(int Index, Token? Remainder)> marks = [];
+    private Token? remainder;
 
     protected bool IsEnd => Peek() is null or { Kind: TokenKind.EOF };
 
     protected void Mark()
     {
-        marks.Push(replayIndex);
+        marks.Push((replayIndex, remainder));
     }
 
     protected void Rewind()
     {
-        replayIndex = marks.Pop();
+        (replayIndex, remainder) = marks.Pop();
     }
 
     protected void Commit()
@@ -30,15 +31,28 @@ public abstract class Parser(ITokenStream tokens)
 
     private Token? RawPeek()
     {
-        if (replayIndex < replay.Count)
-            return replay[replayIndex];
-        return tokens.Peek();
+        if (remainder is { } partial)
+            return partial;
+        return replayIndex < replay.Count ? replay[replayIndex] : tokens.Peek();
     }
 
     private Token? RawRead()
     {
+        if (remainder is { } partial)
+        {
+            remainder = null;
+            return partial;
+        }
         if (replayIndex < replay.Count)
-            return replay[replayIndex++];
+        {
+            var buffered = replay[replayIndex++];
+            if (replayIndex == replay.Count && marks.Count == 0)
+            {
+                replay.Clear();
+                replayIndex = 0;
+            }
+            return buffered;
+        }
         var token = tokens.Read();
         if (token is { } value && marks.Count > 0)
         {
@@ -84,6 +98,27 @@ public abstract class Parser(ITokenStream tokens)
 
         RawRead();
         return token!.Value;
+    }
+
+    protected bool CanReadTypeClose =>
+        Peek() is { Kind: TokenKind.Operator } token && token.Text.StartsWith('>');
+
+    protected Token ReadTypeClose()
+    {
+        if (!CanReadTypeClose)
+            throw Unexpected("'>'");
+        var token = Read()!.Value;
+        if (token.Text.Length > 1)
+        {
+            remainder = new Token
+            {
+                Kind = TokenKind.Operator,
+                Text = token.Text[1..],
+                Position = token.Position with { Column = token.Position.Column + 1 },
+            };
+        }
+        token.Text = ">";
+        return token;
     }
 
     protected ParseException Unexpected(string expected)

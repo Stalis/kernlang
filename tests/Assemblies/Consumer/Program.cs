@@ -140,5 +140,39 @@ if (Math.Abs(Kern.Exports.remF32(5.5f, 2.0f) - 1.5f) > 1e-6f ||
     Kern.Exports.remU8(10, 3) != 1)
     return 23;
 
+if (Kern.Exports.eventRoundtrip() != 1)
+    return 24;
+
+var sequence = new Foreign.TrackedSequence();
+if (Kern.Exports.stopAfterFirst(sequence) != 41 || sequence.Disposals != 1)
+    return 25;
+Kern.Exports.breakAfterFirst(sequence);
+if (sequence.Disposals != 2)
+    return 26;
+try
+{
+    Kern.Exports.failDuringLoop(sequence);
+    return 27;
+}
+catch (FormatException)
+{
+    if (sequence.Disposals != 3)
+        return 28;
+}
+
+if (Kern.Exports.clrCallShapes() != 36)
+    return 29;
+
+var values = new Values { count = 40 };
+if (values[2] != 42 || ((Source<object>)values).get().ToString() != "ok")
+    return 30;
+values[2] = 40;
+if (values.count != 42)
+    return 31;
+var matrix = new int[2, 3];
+matrix[1, 2] = 41;
+if (Kern.Exports.matrixValue(matrix) != 42 || matrix[1, 2] != 42)
+    return 32;
+
 System.Console.WriteLine("C# → Kern → C# passed.");
 return 0;

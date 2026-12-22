@@ -34,5 +34,5 @@ fn log(value: Int32) {
 
 class Box {
     public value: Int32
-    init(value: Int32) { self.value = value }
+    internal Box(value: Int32) { self.value = value }
 }

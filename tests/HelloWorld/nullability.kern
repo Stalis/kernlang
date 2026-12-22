@@ -1,11 +1,11 @@
 class Base {
     public id: i32
-    init(id: i32) { self.id = id }
+    internal Base(id: i32) { self.id = id }
 }
 
 class Child: Base {
     public label: string
-    init(id: i32, label: string): base(id) { self.label = label }
+    internal Child(id: i32, label: string): base(id) { self.label = label }
 }
 
 fn describe(text: string?): string {

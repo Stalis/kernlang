@@ -1,4 +1,8 @@
 <Project>
+  <PropertyGroup>
+    <DebugSymbols>true</DebugSymbols>
+    <DebugType>portable</DebugType>
+  </PropertyGroup>
   <Import Project="Sdk.targets" Sdk="Microsoft.NET.Sdk" />
   <Target Name="CreateManifestResourceNames" />
   <ItemGroup Condition="'$(EnableDefaultKernItems)' == 'true'">
@@ -20,7 +24,7 @@
     <WriteLinesToFile File="$(IntermediateOutputPath)kern.references" Lines="@(ReferencePath->'%(FullPath)')" Overwrite="true" Encoding="UTF-8" />
     <Exec Command="dotnet &quot;$(MSBuildThisFileDirectory)../tools/Kern.Compiler.dll&quot; build --reference-list &quot;$(IntermediateOutputPath)kern.references&quot; --source-list &quot;$(IntermediateOutputPath)kern.sources&quot; --assembly-name &quot;$(AssemblyName)&quot; --output &quot;$(IntermediateOutputPath)&quot; $(KernLibraryOption) $(_KernVersionOption)" />
     <ItemGroup>
-      <FileWrites Include="$(IntermediateOutputPath)kern.sources;$(IntermediateOutputPath)kern.references;$(IntermediateOutputPath)$(AssemblyName).dll;$(IntermediateOutputPath)$(AssemblyName).runtimeconfig.json" />
+      <FileWrites Include="$(IntermediateOutputPath)kern.sources;$(IntermediateOutputPath)kern.references;$(IntermediateOutputPath)$(AssemblyName).dll;$(IntermediateOutputPath)$(AssemblyName).pdb;$(IntermediateOutputPath)$(AssemblyName).runtimeconfig.json" />
     </ItemGroup>
   </Target>
   <PropertyGroup Condition="'$(OutputType)' == 'Library'">

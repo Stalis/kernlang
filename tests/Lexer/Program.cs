@@ -41,12 +41,12 @@ ExpectTokens("comptime fn fn2(x: [Buffer<T>; 2], y: i32) { if x<=1 { return 2.5e
     (TokenKind.RightBrace, "}"), (TokenKind.RightBrace, "}"));
 ExpectTokens("1.member 12e+ / /*a\r\nb*/ // note\r\n\"a\\\"b\" '\\n' 'x'",
     (TokenKind.LiteralNumber, "1"), (TokenKind.Dot, "."), (TokenKind.Identifier, "member"),
-    (TokenKind.LiteralNumber, "12"), (TokenKind.Identifier, "e"), (TokenKind.Operator, "+"),
+    (TokenKind.BadToken, "12e+"),
     (TokenKind.Operator, "/"), (TokenKind.Comment, "/*a\r\nb*/"), (TokenKind.Comment, "// note"),
     (TokenKind.LiteralString, "\"a\\\"b\""), (TokenKind.LiteralChar, "'\\n'"),
     (TokenKind.LiteralChar, "'x'"));
 ExpectTokens("@ '' 'ab' \"bad\\q\" \"open\r\nnext /* open",
-    (TokenKind.BadToken, "@"), (TokenKind.BadToken, "''"), (TokenKind.BadToken, "'ab'"),
+    (TokenKind.At, "@"), (TokenKind.BadToken, "''"), (TokenKind.BadToken, "'ab'"),
     (TokenKind.BadToken, "\"bad\\q\""), (TokenKind.BadToken, "\"open"),
     (TokenKind.Identifier, "next"), (TokenKind.BadToken, "/* open"));
 ExpectTokens("");
@@ -57,6 +57,22 @@ ExpectTokens("true||false&&!flag==false != true >= <= >", (TokenKind.Keyword, "t
     (TokenKind.Keyword, "false"), (TokenKind.Operator, "&&"), (TokenKind.Operator, "!"), (TokenKind.Identifier, "flag"),
     (TokenKind.Operator, "=="), (TokenKind.Keyword, "false"), (TokenKind.Operator, "!="), (TokenKind.Keyword, "true"),
     (TokenKind.Operator, ">="), (TokenKind.Operator, "<="), (TokenKind.Operator, ">"));
+
+ExpectTokens("0xDE_AD 0b10_01u 0o71i64 1_000 2.5e+1f 2d 19.99m 1..2 3..=4 1.ToString",
+    (TokenKind.LiteralNumber, "0xDE_AD"), (TokenKind.LiteralNumber, "0b10_01u"),
+    (TokenKind.LiteralNumber, "0o71i64"), (TokenKind.LiteralNumber, "1_000"), (TokenKind.LiteralNumber, "2.5e+1f"),
+    (TokenKind.LiteralNumber, "2d"), (TokenKind.LiteralNumber, "19.99m"), (TokenKind.LiteralNumber, "1"),
+    (TokenKind.Operator, ".."), (TokenKind.LiteralNumber, "2"), (TokenKind.LiteralNumber, "3"),
+    (TokenKind.Operator, "..="), (TokenKind.LiteralNumber, "4"), (TokenKind.LiteralNumber, "1"),
+    (TokenKind.Dot, "."), (TokenKind.Identifier, "ToString"));
+foreach (var bad in new[] { "0x", "0x_1", "0b102", "0o8", "12__3", "12_", "1.5i64", "1e_3", "1foo" })
+    ExpectTokens(bad, (TokenKind.BadToken, bad));
+ExpectTokens("<<= >>= << >> += -= *= /= %= &= |= ^= & | ^ ~ => -> @",
+    (TokenKind.Operator, "<<="), (TokenKind.Operator, ">>="), (TokenKind.Operator, "<<"), (TokenKind.Operator, ">>"),
+    (TokenKind.Operator, "+="), (TokenKind.Operator, "-="), (TokenKind.Operator, "*="), (TokenKind.Operator, "/="),
+    (TokenKind.Operator, "%="), (TokenKind.Operator, "&="), (TokenKind.Operator, "|="), (TokenKind.Operator, "^="),
+    (TokenKind.Operator, "&"), (TokenKind.Operator, "|"), (TokenKind.Operator, "^"), (TokenKind.Operator, "~"),
+    (TokenKind.FatArrow, "=>"), (TokenKind.Arrow, "->"), (TokenKind.At, "@"));
 
 Console.WriteLine("Lexer checks passed.");
 

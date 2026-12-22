@@ -10,7 +10,7 @@ fn firstElement(items: i32[]): ref i32 {
 
 class Holder {
     public count: i32
-    init(count: i32) { self.count = count }
+    internal Holder(count: i32) { self.count = count }
 }
 
 fn countRef(h: Holder): ref i32 {
@@ -19,7 +19,7 @@ fn countRef(h: Holder): ref i32 {
 
 ref struct Cursor {
     public pos: i32
-    init(pos: i32) { self.pos = pos }
+    internal Cursor(pos: i32) { self.pos = pos }
     public fn next(): i32 {
         self.pos = self.pos + 1
         return self.pos

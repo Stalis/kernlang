@@ -97,6 +97,40 @@ public enum ForeignMode
     On = 5,
 }
 
+public static class CallShapes
+{
+    public static int Calculate(int first, int second = 2) => first * 10 + second;
+    public static void Fill(out int value) => value = 10;
+    public static int Read(in int value) => value;
+    public static int Count(params int[] values) => values.Length;
+}
+
+public sealed class Signals
+{
+    public event Action? Changed;
+    public void Raise() => Changed?.Invoke();
+}
+
+public sealed class TrackedSequence : System.Collections.Generic.IEnumerable<int>
+{
+    public int Disposals { get; private set; }
+
+    public System.Collections.Generic.IEnumerator<int> GetEnumerator()
+    {
+        try
+        {
+            yield return 41;
+            yield return 42;
+        }
+        finally
+        {
+            Disposals++;
+        }
+    }
+
+    System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
+}
+
 #nullable disable
 public static class LegacyApi
 {

@@ -1,24 +1,24 @@
 import Foreign
 
-fn answer(): Int32 {
+public fn answer(): Int32 {
     var initial = Foreign.Arithmetic.Initial
     Foreign.Arithmetic.RejectNegative(initial)
     return Foreign.Arithmetic.Increment(initial)
 }
 
-fn nonNullText(s: string): string {
+public fn nonNullText(s: string): string {
     return Foreign.Arithmetic.EchoNonNull(s)
 }
 
-fn maybeText(s: string?): string? {
+public fn maybeText(s: string?): string? {
     return Foreign.Arithmetic.MaybeEcho(s)
 }
 
-fn nullableInt(n: i32?): i32? {
+public fn nullableInt(n: i32?): i32? {
     return n
 }
 
-fn doubleSum(): i32 {
+public fn doubleSum(): i32 {
     var items = new i32[2]
     items[0] = 10
     items[1] = 11
@@ -26,137 +26,137 @@ fn doubleSum(): i32 {
     return doubled[0] + doubled[1]
 }
 
-fn boxTotal(): i32 {
+public fn boxTotal(): i32 {
     var box = new Foreign.CounterBox(40)
     box.Count = box.Count + 1
     return box.Add(1)
 }
 
-fn pointSum(): i32 {
+public fn pointSum(): i32 {
     var pt = new Foreign.ForeignPoint(19, 23)
     return pt.Sum()
 }
 
-fn isModeOn(): bool {
+public fn isModeOn(): bool {
     return Foreign.ForeignMode.On == Foreign.ForeignMode.On
 }
 
-enum State { Ready = 42 }
-struct Box { public state: State }
-class Counter {
+public enum State { Ready = 42 }
+public struct Box { public state: State }
+public class Counter {
     public fn read(): Int32 { return answer() }
 }
 
-class KernGreeter: Foreign.IGreeter {
+public class KernGreeter: Foreign.IGreeter {
     public fn Greet(name: string): string {
         return System.String.Concat("Hello, ", name)
     }
 }
 
-class KernWidget: Foreign.WidgetBase {
-    init(seed: i32): base(seed) {}
+public class KernWidget: Foreign.WidgetBase {
+    public KernWidget(seed: i32): base(seed) {}
     public override fn Label(): string { return "kern-widget" }
     public override fn Compute(value: i32): i32 { return self.Seed + value + 10 }
 }
 
-class GenericBox<T> {
+public class GenericBox<T> {
     public value: T
-    init(value: T) { self.value = value }
+    public GenericBox(value: T) { self.value = value }
     public fn get(): T { return self.value }
 }
 
 fn addOne(x: i32): i32 { return x + 1 }
-fn makeIncrementer(): (i32) -> i32 { return addOne }
-fn callDelegate(f: (i32) -> i32, x: i32): i32 { return f(x) }
+public fn makeIncrementer(): (i32) -> i32 { return addOne }
+public fn callDelegate(f: (i32) -> i32, x: i32): i32 { return f(x) }
 
-fn takeRefRoundtrip(x: i32): i32 {
+public fn takeRefRoundtrip(x: i32): i32 {
     var v: i32 = x
     Foreign.Arithmetic.TakeRef(ref v)
     return v
 }
 
-struct ReadOnlyCounter {
+public struct ReadOnlyCounter {
     public count: i32
-    init(count: i32) { self.count = count }
+    public ReadOnlyCounter(count: i32) { self.count = count }
     public const fn read(): i32 { return self.count }
 }
 
 // Phase 0 tests:
-fn inferIdentityInt(x: i32): i32 {
+public fn inferIdentityInt(x: i32): i32 {
     return Foreign.Arithmetic.Identity(x)
 }
 
-fn inferIdentityStr(s: string): string {
+public fn inferIdentityStr(s: string): string {
     return Foreign.Arithmetic.Identity(s)
 }
 
-fn readReadonlyPoint(p: const Foreign.ReadonlyPoint): i32 {
+public fn readReadonlyPoint(p: const Foreign.ReadonlyPoint): i32 {
     return p.GetX()
 }
 
-fn (self: i32) plusTwo(): i32 {
+public fn (self: i32) plusTwo(): i32 {
     return self + 2
 }
 
-fn callClrExtension(s: string): string {
+public fn callClrExtension(s: string): string {
     return s.Exclaim()
 }
 
-class KernOverloaded: Foreign.IOverloaded {
+public class KernOverloaded: Foreign.IOverloaded {
     public fn Format(value: i32): string { return value.ToString() }
     public fn Format(value: string): string { return System.String.Concat("s:", value) }
 }
 
-class KernOverloadedBase: Foreign.OverloadedBase {
+public class KernOverloadedBase: Foreign.OverloadedBase {
     public override fn Render(value: i32): string { return value.ToString() }
     public override fn Render(value: string): string { return System.String.Concat("r:", value) }
 }
 
-fn intPtrRoundtrip(x: i64): i64 {
+public fn intPtrRoundtrip(x: i64): i64 {
     var p: System.IntPtr = new System.IntPtr(x)
     return p.ToInt64()
 }
 
-fn uintPtrRoundtrip(x: u64): u64 {
+public fn uintPtrRoundtrip(x: u64): u64 {
     var p: System.UIntPtr = new System.UIntPtr(x)
     return p.ToUInt64()
 }
 
-fn compareIntViaInterface(a: i32, b: i32): i32 {
+public fn compareIntViaInterface(a: i32, b: i32): i32 {
     var cmp: System.IComparable = a
     return cmp.CompareTo(b)
 }
 
-fn compareIntViaClrMethod(a: i32, b: i32): i32 {
+public fn compareIntViaClrMethod(a: i32, b: i32): i32 {
     return Foreign.Arithmetic.CompareAny(a, b)
 }
 
-fn formatIntViaInterface(a: i32): string {
+public fn formatIntViaInterface(a: i32): string {
     var fmt: System.IFormattable = a
     return fmt.ToString("D3", null)
 }
 
-fn nullableToString(n: i32?): string {
+public fn nullableToString(n: i32?): string {
     return n.ToString()
 }
 
-fn nullableGetHashCode(n: i32?): i32 {
+public fn nullableGetHashCode(n: i32?): i32 {
     return n.GetHashCode()
 }
 
-fn nullableEquals(n: i32?, other: object?): bool {
+public fn nullableEquals(n: i32?, other: object?): bool {
     return n.Equals(other)
 }
 
 class OverloadBox<T> {
     public tag: string
-    init(x: i32) { self.tag = x.ToString() }
-    init(x: string) { self.tag = x }
+    internal OverloadBox(x: i32) { self.tag = x.ToString() }
+    internal OverloadBox(x: string) { self.tag = x }
     public fn pick(x: i32): string { return System.String.Concat("i:", x.ToString()) }
     public fn pick(x: string): string { return System.String.Concat("s:", x) }
 }
 
-fn testOverloadBox(): string {
+public fn testOverloadBox(): string {
     var one: i32 = 1
     var two: i32 = 2
     var b1 = new OverloadBox<i64>(one)
@@ -166,11 +166,60 @@ fn testOverloadBox(): string {
 
 fn needClass<T>(x: T): bool where T: class { return true }
 fn wrapGenericArray<T>(arr: T[]): bool { return needClass<T[]>(arr) }
-fn testGenericArrayClassConstraint(): bool {
+public fn testGenericArrayClassConstraint(): bool {
     var a = new i32[1]
     return wrapGenericArray<i32>(a)
 }
 
-fn remF32(a: f32, b: f32): f32 { return a % b }
-fn remI8(a: i8, b: i8): i8 { return a % b }
-fn remU8(a: u8, b: u8): u8 { return a % b }
+public fn remF32(a: f32, b: f32): f32 { return a % b }
+public fn remI8(a: i8, b: i8): i8 { return a % b }
+public fn remU8(a: u8, b: u8): u8 { return a % b }
+
+class EventCounter { public static count: i64 }
+public fn eventRoundtrip(): i64 {
+    var signals = new Foreign.Signals()
+    var handler: System.Action = fn() { EventCounter.count += 1 }
+    signals.Changed += handler
+    signals.Raise()
+    signals.Changed -= handler
+    signals.Raise()
+    return EventCounter.count
+}
+
+public fn stopAfterFirst(sequence: Foreign.TrackedSequence): i32 {
+    for item in sequence { return item }
+    return 0
+}
+
+public fn breakAfterFirst(sequence: Foreign.TrackedSequence) {
+    for item in sequence { break }
+}
+
+public fn failDuringLoop(sequence: Foreign.TrackedSequence) {
+    for item in sequence { System.Int32.Parse("bad") }
+}
+
+public fn clrCallShapes(): i32 {
+    var a: i32 = Foreign.CallShapes.Calculate(second: 2, first: 1)
+    var b: i32 = Foreign.CallShapes.Calculate(1)
+    Foreign.CallShapes.Fill(out var n)
+    return a + b + Foreign.CallShapes.Read(in n) + Foreign.CallShapes.Count(1, 2)
+}
+
+public interface Source<out T> {
+    fn get(): T
+}
+
+public class Values: Source<string> {
+    public count: i32 { get; set; }
+    public self[index: i32]: i32 {
+        get { return self.count + index }
+        set { self.count = value + index }
+    }
+    fn Source<string>.get(): string { return "ok" }
+}
+
+public fn matrixValue(matrix: i32[,]): i32 {
+    matrix[1, 2] += 1
+    return matrix[1, 2]
+}
