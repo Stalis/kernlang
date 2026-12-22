@@ -2,16 +2,60 @@ namespace Kern.Compiler;
 
 public abstract class Parser(ITokenStream tokens)
 {
+    private readonly List<Token> replay = [];
+    private int replayIndex;
+    private readonly Stack<int> marks = [];
+
     protected bool IsEnd => Peek() is null or { Kind: TokenKind.EOF };
+
+    protected void Mark()
+    {
+        marks.Push(replayIndex);
+    }
+
+    protected void Rewind()
+    {
+        replayIndex = marks.Pop();
+    }
+
+    protected void Commit()
+    {
+        marks.Pop();
+        if (marks.Count == 0 && replayIndex > 0)
+        {
+            replay.RemoveRange(0, replayIndex);
+            replayIndex = 0;
+        }
+    }
+
+    private Token? RawPeek()
+    {
+        if (replayIndex < replay.Count)
+            return replay[replayIndex];
+        return tokens.Peek();
+    }
+
+    private Token? RawRead()
+    {
+        if (replayIndex < replay.Count)
+            return replay[replayIndex++];
+        var token = tokens.Read();
+        if (token is { } value && marks.Count > 0)
+        {
+            replay.Add(value);
+            replayIndex++;
+        }
+        return token;
+    }
 
     protected Token? Peek()
     {
-        while (tokens.Peek() is { } token)
+        while (RawPeek() is { } token)
         {
             if (token.Kind is not (TokenKind.Whitespace or TokenKind.Comment))
                 return token;
 
-            tokens.Read();
+            RawRead();
         }
 
         return null;
@@ -20,7 +64,7 @@ public abstract class Parser(ITokenStream tokens)
     protected Token? Read()
     {
         Peek();
-        return tokens.Read();
+        return RawRead();
     }
 
     protected bool TryRead(TokenKind kind, string? text = null)
@@ -28,7 +72,7 @@ public abstract class Parser(ITokenStream tokens)
         if (!Matches(Peek(), kind, text))
             return false;
 
-        tokens.Read();
+        RawRead();
         return true;
     }
 
@@ -38,7 +82,7 @@ public abstract class Parser(ITokenStream tokens)
         if (!Matches(token, kind, text))
             throw Unexpected(text is null ? kind.ToString() : $"'{text}'");
 
-        tokens.Read();
+        RawRead();
         return token!.Value;
     }
 

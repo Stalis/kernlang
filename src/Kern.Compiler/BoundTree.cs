@@ -8,6 +8,21 @@ public readonly record struct BoundSpan(SourcePosition Start, int Length)
     internal static BoundSpan From(Token token) => new(token.Position, token.Text.Length);
 }
 
+public sealed class BoundTypeParameter(string name, int position, bool isMethodParameter, BoundSpan span)
+{
+    public string Name { get; } = name;
+    public int Position { get; } = position;
+    public bool IsMethodParameter { get; } = isMethodParameter;
+    public BoundSpan Span { get; } = span;
+    public bool RequireClass { get; internal set; }
+    public bool RequireStruct { get; internal set; }
+    public bool RequireNew { get; internal set; }
+    public List<KernType> Constraints { get; } = [];
+    public object? Owner { get; internal set; }
+
+    public override string ToString() => Name;
+}
+
 public readonly struct KernType : IEquatable<KernType>
 {
     private readonly PrimitiveTypeCode primitive;
@@ -15,15 +30,20 @@ public readonly struct KernType : IEquatable<KernType>
     private readonly BoundEnum? enumType;
     private readonly BoundInterface? interfaceType;
     private readonly Type? clrType;
+    private readonly BoundTypeParameter? typeParameter;
+    private readonly KernType[]? genericArguments;
 
     public KernType(PrimitiveTypeCode primitive, BoundAggregate? aggregate = null, BoundEnum? Enum = null,
-        BoundInterface? Interface = null, Type? clrType = null)
+        BoundInterface? Interface = null, Type? clrType = null, BoundTypeParameter? typeParameter = null,
+        KernType[]? genericArguments = null)
     {
         this.primitive = primitive;
         this.aggregate = aggregate;
         enumType = Enum;
         interfaceType = Interface;
         this.clrType = clrType;
+        this.typeParameter = typeParameter;
+        this.genericArguments = genericArguments is { Length: > 0 } ? genericArguments : null;
     }
 
     public static readonly KernType Void = new(PrimitiveTypeCode.Void);
@@ -34,27 +54,35 @@ public readonly struct KernType : IEquatable<KernType>
     public int ArrayDepth { get; private init; }
     public bool IsNullable { get; private init; }
     public bool ElementIsNullable { get; private init; }
+    public bool IsByRef { get; private init; }
+    public bool IsConst { get; private init; }
 
-    public PrimitiveTypeCode Primitive => ArrayDepth == 0 ? primitive : default;
-    public BoundAggregate? Aggregate => ArrayDepth == 0 ? aggregate : null;
-    public BoundEnum? Enum => ArrayDepth == 0 ? enumType : null;
-    public BoundInterface? Interface => ArrayDepth == 0 ? interfaceType : null;
-    public Type? ClrType => ArrayDepth == 0 ? clrType : null;
-    public bool IsVoid => ArrayDepth == 0 && !IsNullable && primitive == PrimitiveTypeCode.Void && aggregate is null && enumType is null && interfaceType is null && clrType is null;
+    public PrimitiveTypeCode Primitive => ArrayDepth == 0 && !IsByRef ? primitive : default;
+    public BoundAggregate? Aggregate => ArrayDepth == 0 && !IsByRef ? aggregate : null;
+    public BoundEnum? Enum => ArrayDepth == 0 && !IsByRef ? enumType : null;
+    public BoundInterface? Interface => ArrayDepth == 0 && !IsByRef ? interfaceType : null;
+    public Type? ClrType => ArrayDepth == 0 && !IsByRef ? clrType : null;
+    public BoundTypeParameter? TypeParameter => ArrayDepth == 0 && !IsByRef ? typeParameter : null;
+    public IReadOnlyList<KernType> GenericArguments => ArrayDepth == 0 && genericArguments is not null ? genericArguments : [];
+    public bool IsGenericInstance => ArrayDepth == 0 && genericArguments is { Length: > 0 };
 
-    public bool IsSignedInteger => ArrayDepth == 0 && !IsNullable &&
+    public bool IsVoid => ArrayDepth == 0 && !IsNullable && !IsByRef && primitive == PrimitiveTypeCode.Void &&
+        aggregate is null && enumType is null && interfaceType is null && clrType is null && typeParameter is null;
+
+    public bool IsSignedInteger => ArrayDepth == 0 && !IsNullable && !IsByRef &&
         primitive is PrimitiveTypeCode.SByte or PrimitiveTypeCode.Int16 or PrimitiveTypeCode.Int32 or PrimitiveTypeCode.Int64;
-    public bool IsUnsignedInteger => ArrayDepth == 0 && !IsNullable &&
+    public bool IsUnsignedInteger => ArrayDepth == 0 && !IsNullable && !IsByRef &&
         primitive is PrimitiveTypeCode.Byte or PrimitiveTypeCode.UInt16 or PrimitiveTypeCode.UInt32 or PrimitiveTypeCode.UInt64;
     public bool IsInteger => IsSignedInteger || IsUnsignedInteger;
-    public bool IsFloatingPoint => ArrayDepth == 0 && !IsNullable &&
+    public bool IsFloatingPoint => ArrayDepth == 0 && !IsNullable && !IsByRef &&
         primitive is PrimitiveTypeCode.Single or PrimitiveTypeCode.Double;
     public bool IsNumeric => IsInteger || IsFloatingPoint;
 
-    public bool IsValueType => !IsVoid && ArrayDepth == 0 && (
+    public bool IsValueType => !IsVoid && !IsByRef && ArrayDepth == 0 && (
         aggregate is { IsStruct: true } ||
         enumType is not null ||
         clrType is { IsValueType: true } ||
+        typeParameter is { RequireStruct: true } ||
         primitive is PrimitiveTypeCode.Boolean or PrimitiveTypeCode.Char
             or PrimitiveTypeCode.SByte or PrimitiveTypeCode.Byte
             or PrimitiveTypeCode.Int16 or PrimitiveTypeCode.UInt16
@@ -62,20 +90,84 @@ public readonly struct KernType : IEquatable<KernType>
             or PrimitiveTypeCode.Int64 or PrimitiveTypeCode.UInt64
             or PrimitiveTypeCode.Single or PrimitiveTypeCode.Double);
 
-    public bool IsReferenceType => !IsVoid && !IsValueType;
-    public bool IsNullableValueType => IsNullable && IsValueType;
-    public bool IsEnum => ArrayDepth == 0 && !IsNullable && (enumType is not null || clrType is { IsEnum: true });
+    public bool IsReferenceType => !IsVoid && !IsByRef && !IsValueType && typeParameter is null ||
+        (typeParameter is { RequireClass: true } && !IsByRef && ArrayDepth == 0);
+    public bool IsNullableValueType => IsNullable && IsValueType && !IsByRef;
+    public bool IsEnum => ArrayDepth == 0 && !IsNullable && !IsByRef && (enumType is not null || clrType is { IsEnum: true });
+    public bool IsByRefLike => !IsByRef && ArrayDepth == 0 && (aggregate is { IsRefStruct: true } || clrType is { IsByRefLike: true });
+    public bool IsDelegate => !IsByRef && ArrayDepth == 0 && clrType is not null && IsDelegateClrType(clrType);
 
-    internal KernType LeafType => this with { ArrayDepth = 0, IsNullable = ElementIsNullable, ElementIsNullable = false };
+    internal static bool IsDelegateClrType(Type type)
+    {
+        try
+        {
+            for (var current = type.BaseType; current is not null; current = current.BaseType)
+            {
+                if (current.FullName is "System.MulticastDelegate" or "System.Delegate")
+                    return true;
+            }
+        }
+        catch (FileNotFoundException) { }
+        catch (FileLoadException) { }
+        catch (TypeLoadException) { }
+        return false;
+    }
+
+    internal KernType LeafType => this with { ArrayDepth = 0, IsNullable = ElementIsNullable, ElementIsNullable = false, IsByRef = false };
     internal KernType ElementType => ArrayDepth == 1
-        ? this with { ArrayDepth = 0, IsNullable = ElementIsNullable, ElementIsNullable = false }
-        : this with { ArrayDepth = ArrayDepth - 1, IsNullable = false };
+        ? this with { ArrayDepth = 0, IsNullable = ElementIsNullable, ElementIsNullable = false, IsByRef = false, IsConst = IsConst }
+        : this with { ArrayDepth = ArrayDepth - 1, IsNullable = false, IsByRef = false, IsConst = IsConst };
     internal KernType NonNullable => this with { IsNullable = false };
     internal KernType AsNullable => IsVoid ? this : this with { IsNullable = true };
+    internal KernType AsByRef => this with { IsByRef = true };
+    internal KernType WithoutByRef => this with { IsByRef = false };
+    internal KernType AsConst => IsVoid || IsValueType && ArrayDepth == 0 && aggregate is null && clrType is null ? this : this with { IsConst = true };
+    internal KernType WithoutConst => this with { IsConst = false };
     internal KernType WithNullability(bool isNullable, bool elementIsNullable = false) =>
         this with { IsNullable = isNullable, ElementIsNullable = elementIsNullable };
     internal KernType WithArrayDepth(int depth, bool isNullable = false, bool elementIsNullable = false) =>
         this with { ArrayDepth = depth, IsNullable = isNullable, ElementIsNullable = depth > 0 && elementIsNullable };
+    internal KernType WithGenericArguments(KernType[] args) =>
+        new(primitive, aggregate, enumType, interfaceType, clrType, typeParameter, args)
+        {
+            ArrayDepth = ArrayDepth,
+            IsNullable = IsNullable,
+            ElementIsNullable = ElementIsNullable,
+            IsByRef = IsByRef,
+            IsConst = IsConst,
+        };
+
+    internal KernType Substitute(IReadOnlyDictionary<BoundTypeParameter, KernType> map)
+    {
+        if (map.Count == 0)
+            return this;
+        if (typeParameter is { } tp && map.TryGetValue(tp, out var replacement))
+        {
+            var result = replacement;
+            if (ArrayDepth > 0)
+                result = result.WithArrayDepth(result.ArrayDepth + ArrayDepth, IsNullable, ElementIsNullable || result.IsNullable);
+            else if (IsNullable)
+                result = result.AsNullable;
+            if (IsByRef)
+                result = result.AsByRef;
+            if (IsConst)
+                result = result.AsConst;
+            return result;
+        }
+        if (genericArguments is { Length: > 0 } args)
+        {
+            var substituted = new KernType[args.Length];
+            var changed = false;
+            for (var i = 0; i < args.Length; i++)
+            {
+                substituted[i] = args[i].Substitute(map);
+                changed |= substituted[i] != args[i];
+            }
+            if (changed)
+                return WithGenericArguments(substituted);
+        }
+        return this;
+    }
 
     internal Type ClrPrimitive => Primitive switch
     {
@@ -96,15 +188,32 @@ public readonly struct KernType : IEquatable<KernType>
         _ => throw new InvalidOperationException("Unsupported CLR primitive type."),
     };
 
-    public bool Equals(KernType other) =>
-        primitive == other.primitive &&
-        ReferenceEquals(aggregate, other.aggregate) &&
-        ReferenceEquals(enumType, other.enumType) &&
-        ReferenceEquals(interfaceType, other.interfaceType) &&
-        ArrayDepth == other.ArrayDepth &&
-        IsNullable == other.IsNullable &&
-        ElementIsNullable == other.ElementIsNullable &&
-        SameClrType(clrType, other.clrType);
+    public bool Equals(KernType other)
+    {
+        if (primitive != other.primitive ||
+            !ReferenceEquals(aggregate, other.aggregate) ||
+            !ReferenceEquals(enumType, other.enumType) ||
+            !ReferenceEquals(interfaceType, other.interfaceType) ||
+            !ReferenceEquals(typeParameter, other.typeParameter) ||
+            ArrayDepth != other.ArrayDepth ||
+            IsNullable != other.IsNullable ||
+            ElementIsNullable != other.ElementIsNullable ||
+            IsByRef != other.IsByRef ||
+            IsConst != other.IsConst ||
+            !SameClrType(clrType, other.clrType))
+            return false;
+
+        var leftLen = genericArguments?.Length ?? 0;
+        var rightLen = other.genericArguments?.Length ?? 0;
+        if (leftLen != rightLen)
+            return false;
+        for (var i = 0; i < leftLen; i++)
+        {
+            if (genericArguments![i] != other.genericArguments![i])
+                return false;
+        }
+        return true;
+    }
 
     public override bool Equals(object? obj) => obj is KernType other && Equals(other);
 
@@ -115,13 +224,21 @@ public readonly struct KernType : IEquatable<KernType>
         hash.Add(aggregate);
         hash.Add(enumType);
         hash.Add(interfaceType);
+        hash.Add(typeParameter);
         hash.Add(ArrayDepth);
         hash.Add(IsNullable);
         hash.Add(ElementIsNullable);
+        hash.Add(IsByRef);
+        hash.Add(IsConst);
         if (clrType is not null)
         {
             hash.Add(clrType.Assembly.GetName().Name, StringComparer.Ordinal);
             hash.Add(clrType.FullName, StringComparer.Ordinal);
+        }
+        if (genericArguments is not null)
+        {
+            foreach (var arg in genericArguments)
+                hash.Add(arg);
         }
         return hash.ToHashCode();
     }
@@ -135,21 +252,38 @@ public readonly struct KernType : IEquatable<KernType>
             return true;
         if (left is null || right is null)
             return false;
-        return left.FullName == right.FullName &&
+        var leftName = left.IsGenericType && !left.IsGenericTypeDefinition ? left.GetGenericTypeDefinition().FullName : left.FullName;
+        var rightName = right.IsGenericType && !right.IsGenericTypeDefinition ? right.GetGenericTypeDefinition().FullName : right.FullName;
+        return leftName == rightName &&
             string.Equals(left.Assembly.GetName().Name, right.Assembly.GetName().Name, StringComparison.Ordinal);
     }
 
     public override string ToString()
     {
-        var name = aggregate?.FullName ?? enumType?.FullName ?? interfaceType?.FullName
-            ?? clrType?.FullName ?? primitive.ToString();
+        var name = typeParameter?.Name ?? aggregate?.FullName ?? enumType?.FullName ?? interfaceType?.FullName
+            ?? (clrType is not null ? FormatClrName(clrType) : primitive.ToString());
+        if (genericArguments is { Length: > 0 } args)
+            name += "<" + string.Join(", ", args) + ">";
         if (ArrayDepth > 0)
         {
             if (ElementIsNullable)
                 name += "?";
             name += string.Concat(Enumerable.Repeat("[]", ArrayDepth));
         }
-        return IsNullable ? name + "?" : name;
+        if (IsNullable)
+            name += "?";
+        if (IsConst)
+            name = "const " + name;
+        if (IsByRef)
+            name = "ref " + name;
+        return name;
+    }
+
+    private static string FormatClrName(Type type)
+    {
+        var full = type.FullName ?? type.Name;
+        var tick = full.IndexOf('`');
+        return tick >= 0 ? full[..tick] : full;
     }
 }
 
@@ -162,18 +296,25 @@ public sealed record BoundProgram(BoundRoutine? EntryPoint, IReadOnlyList<BoundR
     public IReadOnlyList<BoundModule> Modules { get; init; } = [];
 }
 
-public sealed class BoundAggregate(string name, BoundSpan span, bool isStruct, string? @namespace = null)
+public sealed class BoundAggregate(string name, BoundSpan span, bool isStruct, string? @namespace = null, bool isRefStruct = false)
 {
     public string Name { get; } = name;
     public string? Namespace { get; } = @namespace;
+    public bool IsRefStruct { get; } = isRefStruct;
+    public IReadOnlyList<BoundTypeParameter> TypeParameters { get; internal set; } = [];
+    public string ClrName => TypeParameters.Count == 0 ? Name : $"{Name}`{TypeParameters.Count}";
     public string FullName => string.IsNullOrEmpty(Namespace) ? Name : $"{Namespace}.{Name}";
     public BoundSpan Span { get; } = span;
     public bool IsStruct { get; } = isStruct;
     public BoundAggregate? BaseClass { get; internal set; }
+    public KernType? BaseType { get; internal set; }
     public Type? ClrBaseClass { get; internal set; }
     public IReadOnlyList<BoundInterface> Interfaces { get; internal set; } = [];
+    public IReadOnlyList<KernType> InterfaceTypes { get; internal set; } = [];
     public IReadOnlyList<Type> ClrInterfaces { get; internal set; } = [];
+    public IReadOnlyList<KernType> ClrInterfaceTypes { get; internal set; } = [];
     public BoundRoutine Constructor { get; internal set; } = null!;
+    public IReadOnlyList<BoundRoutine> Constructors { get; internal set; } = [];
     public IReadOnlyList<BoundField> Fields { get; internal set; } = [];
     public IReadOnlyList<BoundRoutine> Methods { get; internal set; } = [];
 }
@@ -190,8 +331,11 @@ public sealed class BoundInterface(string name, string? @namespace = null)
 {
     public string Name { get; } = name;
     public string? Namespace { get; } = @namespace;
+    public IReadOnlyList<BoundTypeParameter> TypeParameters { get; internal set; } = [];
+    public string ClrName => TypeParameters.Count == 0 ? Name : $"{Name}`{TypeParameters.Count}";
     public string FullName => string.IsNullOrEmpty(Namespace) ? Name : $"{Namespace}.{Name}";
     public IReadOnlyDictionary<string, BoundRoutine> Methods { get; internal set; } = null!;
+    public IReadOnlyList<BoundRoutine> AllMethods { get; internal set; } = [];
 }
 
 public sealed class BoundField(string name, KernType type, MemberVisibility visibility, BoundSpan span)
@@ -209,11 +353,15 @@ public sealed class BoundRoutine(string name, BoundAggregate? owner, IReadOnlyLi
     public BoundAggregate? Owner { get; } = owner;
     public BoundInterface? Interface { get; internal init; }
     public string? ModuleName { get; internal init; }
+    public bool IsExtension { get; internal init; }
+    public bool IsConst { get; internal init; }
+    public IReadOnlyList<BoundTypeParameter> TypeParameters { get; internal set; } = [];
     public MethodDispatch Dispatch { get; internal init; }
     internal bool ImplementsInterfaceMethod { get; set; }
     internal MethodInfo? OverridesClrMethod { get; set; }
     internal bool ImplementsClrInterfaceMethod { get; set; }
     internal ConstructorInfo? BaseClrConstructor { get; set; }
+    internal BoundRoutine? BaseConstructor { get; set; }
     public IReadOnlyList<BoundVariable> Parameters { get; } = parameters;
     public KernType Result { get; } = result;
     public MemberVisibility Visibility { get; } = visibility;
@@ -286,7 +434,7 @@ public abstract record BoundPlace(KernType Type, BoundSpan Span) : BoundExpressi
     {
         while (expression is BoundFieldPlace field)
         {
-            if (field.Receiver.Type.Aggregate is not { IsStruct: true } && field.Receiver.Type.ClrType is not { IsValueType: true })
+            if (!field.Receiver.Type.IsValueType)
                 return true;
             expression = field.Receiver;
         }
@@ -294,19 +442,23 @@ public abstract record BoundPlace(KernType Type, BoundSpan Span) : BoundExpressi
         {
             if (clrField.Receiver is null)
                 return true;
-            if (clrField.Receiver.Type.Aggregate is not { IsStruct: true } && clrField.Receiver.Type.ClrType is not { IsValueType: true })
+            if (!clrField.Receiver.Type.IsValueType)
                 return true;
             expression = clrField.Receiver;
         }
-        return expression is BoundSelf or BoundIndex or BoundVariablePlace { Variable.IsParameter: false };
+        return expression is BoundSelf or BoundIndex or BoundDeref or BoundVariablePlace { Variable.IsParameter: false }
+            or BoundVariablePlace { Variable.Type.IsByRef: true };
     }
 }
 public sealed record BoundVariablePlace(BoundVariable Variable, BoundSpan Span) : BoundPlace(Variable.Type, Span);
-public sealed record BoundFieldPlace(BoundExpression Receiver, BoundField Field, BoundSpan Span) : BoundPlace(Field.Type, Span);
+public sealed record BoundDeref(BoundExpression Reference, BoundSpan Span) : BoundPlace(Reference.Type.WithoutByRef, Span);
+public sealed record BoundRef(BoundPlace Place, BoundSpan Span) : BoundExpression(Place.Type.AsByRef, Span);
+public sealed record BoundFieldPlace(BoundExpression Receiver, BoundField Field, BoundSpan Span, KernType? EffectiveType = null)
+    : BoundPlace(EffectiveType ?? Field.Type, Span);
 public sealed record BoundClrFieldPlace(FieldInfo Field, Type ReceiverType, BoundExpression? Receiver, KernType Type, BoundSpan Span)
     : BoundPlace(Type, Span);
-public sealed record BoundIndex(BoundExpression Receiver, BoundExpression Index, BoundSpan Span)
-    : BoundPlace(Receiver.Type.ElementType, Span);
+public sealed record BoundIndex(BoundExpression Receiver, BoundExpression Index, BoundSpan Span, KernType? EffectiveType = null)
+    : BoundPlace(EffectiveType ?? Receiver.Type.ElementType, Span);
 public sealed record BoundNewArray(KernType Type, BoundExpression Length, BoundSpan Span) : BoundExpression(Type, Span);
 public sealed record BoundArrayLength(BoundExpression Receiver, BoundSpan Span)
     : BoundExpression(new KernType(PrimitiveTypeCode.Int64), Span);
@@ -328,12 +480,19 @@ public enum BoundBinaryOperator
 }
 public sealed record BoundBinary(BoundExpression Left, BoundBinaryOperator Operator, BoundExpression Right, KernType Type,
     BoundSpan Span) : BoundExpression(Type, Span);
-public sealed record BoundNew(BoundAggregate Aggregate, IReadOnlyList<BoundExpression> Arguments, BoundSpan Span)
-    : BoundExpression(new KernType(default, Aggregate), Span);
+public sealed record BoundNew(BoundAggregate Aggregate, IReadOnlyList<BoundExpression> Arguments, BoundSpan Span,
+    KernType? ConstructedType = null, BoundRoutine? Constructor = null)
+    : BoundExpression(ConstructedType ?? new KernType(default, Aggregate), Span);
 public sealed record BoundNewClr(ConstructorInfo? Constructor, Type TargetType, IReadOnlyList<BoundExpression> Arguments,
     KernType Type, BoundSpan Span) : BoundExpression(Type, Span);
-public sealed record BoundCall(BoundRoutine Method, BoundExpression? Receiver, IReadOnlyList<BoundExpression> Arguments, BoundSpan Span)
-    : BoundExpression(Method.Result, Span);
+public sealed record BoundCall(BoundRoutine Method, BoundExpression? Receiver, IReadOnlyList<BoundExpression> Arguments, BoundSpan Span,
+    KernType? ResultType = null, IReadOnlyList<KernType>? TypeArguments = null)
+    : BoundExpression(ResultType ?? Method.Result, Span);
+public sealed record BoundDelegateCreate(BoundRoutine? Routine, MethodInfo? ClrMethod, BoundExpression? Receiver,
+    KernType DelegateType, BoundSpan Span, IReadOnlyList<KernType>? TypeArguments = null)
+    : BoundExpression(DelegateType, Span);
+public sealed record BoundDelegateInvoke(BoundExpression Target, IReadOnlyList<BoundExpression> Arguments,
+    KernType ReturnType, BoundSpan Span) : BoundExpression(ReturnType, Span);
 public sealed record BoundBox(BoundExpression Value, KernType Type) : BoundExpression(Type, Value.Span);
 public enum ConversionKind
 {
@@ -354,4 +513,5 @@ public enum ConversionKind
 public sealed record BoundConversion(BoundExpression Operand, KernType TargetType, ConversionKind Kind, BoundSpan Span)
     : BoundExpression(TargetType, Span);
 public sealed record BoundClrCall(MethodInfo Method, Type ReceiverType, BoundExpression? Receiver,
-    IReadOnlyList<BoundExpression> Arguments, KernType Type, BoundSpan Span, bool IsNonVirtual = false) : BoundExpression(Type, Span);
+    IReadOnlyList<BoundExpression> Arguments, KernType Type, BoundSpan Span, bool IsNonVirtual = false,
+    IReadOnlyList<KernType>? TypeArguments = null) : BoundExpression(Type, Span);

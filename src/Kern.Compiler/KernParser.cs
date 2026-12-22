@@ -36,9 +36,14 @@ public sealed class KernParser(ITokenStream tokens) : Parser(tokens)
             if (Peek() is { Kind: TokenKind.Keyword, Text: "import" })
                 throw Unexpected("a top-level declaration ('import' must appear before declarations)");
             if (TryRead(TokenKind.Keyword, "class"))
-                aggregates.Add(ParseAggregate(isStruct: false));
+                aggregates.Add(ParseAggregate(isStruct: false, isRefStruct: false));
+            else if (TryRead(TokenKind.Keyword, "ref"))
+            {
+                Expect(TokenKind.Keyword, "struct");
+                aggregates.Add(ParseAggregate(isStruct: true, isRefStruct: true));
+            }
             else if (TryRead(TokenKind.Keyword, "struct"))
-                aggregates.Add(ParseAggregate(isStruct: true));
+                aggregates.Add(ParseAggregate(isStruct: true, isRefStruct: false));
             else if (TryRead(TokenKind.Keyword, "enum"))
                 enums.Add(ParseEnum());
             else if (TryRead(TokenKind.Keyword, "interface"))
@@ -52,41 +57,59 @@ public sealed class KernParser(ITokenStream tokens) : Parser(tokens)
 
     private FunctionSyntax ParseFunction()
     {
+        var isConst = TryRead(TokenKind.Keyword, "const");
         Expect(TokenKind.Keyword, "fn");
+        ParameterSyntax? receiver = null;
+        if (TryRead(TokenKind.LeftParenthesis))
+        {
+            var recvName = Peek() is { Kind: TokenKind.Keyword, Text: "self" } selfToken ? Read()!.Value : Expect(TokenKind.Identifier);
+            Expect(TokenKind.Colon, ":");
+            var recvType = ParseType();
+            Expect(TokenKind.RightParenthesis, ")");
+            receiver = new ParameterSyntax(recvName, recvType);
+        }
         var name = Expect(TokenKind.Identifier);
+        var typeParams = ParseOptionalTypeParameters();
         var parameters = ParseParameters();
         TypeSyntax? result = TryRead(TokenKind.Colon) ? ParseType() : null;
-        return new FunctionSyntax(name, parameters, result, ParseBody());
+        var constraints = ParseWhereConstraints();
+        return new FunctionSyntax(name, parameters, result, ParseBody(), typeParams, constraints, receiver, isConst);
     }
 
-    private AggregateSyntax ParseAggregate(bool isStruct)
+    private AggregateSyntax ParseAggregate(bool isStruct, bool isRefStruct)
     {
         var name = Expect(TokenKind.Identifier);
-        var bases = new List<QualifiedName>();
+        var typeParams = ParseOptionalTypeParameters();
+        var bases = new List<TypeSyntax>();
         if (TryRead(TokenKind.Colon))
         {
             do
-                bases.Add(ParseName(Expect(TokenKind.Identifier)));
+                bases.Add(ParseType());
             while (TryRead(TokenKind.Comma));
         }
+        var constraints = ParseWhereConstraints();
         Expect(TokenKind.LeftBrace, "{");
         var fields = new List<FieldSyntax>();
         var methods = new List<MethodSyntax>();
-        ConstructorSyntax? constructor = null;
+        var constructors = new List<ConstructorSyntax>();
         while (!TryRead(TokenKind.RightBrace))
         {
             var visibility = TryRead(TokenKind.Keyword, "public") ? MemberVisibility.Public
                 : TryRead(TokenKind.Keyword, "protected") ? MemberVisibility.Protected : MemberVisibility.Private;
             var dispatch = TryRead(TokenKind.Keyword, "virtual") ? MethodDispatch.Virtual
                 : TryRead(TokenKind.Keyword, "override") ? MethodDispatch.Override : MethodDispatch.NonVirtual;
-            if (dispatch != MethodDispatch.NonVirtual && Peek() is not { Kind: TokenKind.Keyword, Text: "fn" })
+            var isConst = TryRead(TokenKind.Keyword, "const");
+            if ((dispatch != MethodDispatch.NonVirtual || isConst) && Peek() is not { Kind: TokenKind.Keyword, Text: "fn" })
                 throw Unexpected("'fn'");
             if (TryRead(TokenKind.Keyword, "fn"))
             {
                 var method = Expect(TokenKind.Identifier);
+                var methodTypeParams = ParseOptionalTypeParameters();
                 var parameters = ParseParameters();
                 TypeSyntax? result = TryRead(TokenKind.Colon) ? ParseType() : null;
-                methods.Add(new MethodSyntax(method, parameters, result, visibility, dispatch, ParseBody()));
+                var methodConstraints = ParseWhereConstraints();
+                methods.Add(new MethodSyntax(method, parameters, result, visibility, dispatch, ParseBody(),
+                    methodTypeParams, methodConstraints, isConst));
             }
             else if (visibility != MemberVisibility.Private || Peek() is { Kind: TokenKind.Identifier })
             {
@@ -95,34 +118,128 @@ public sealed class KernParser(ITokenStream tokens) : Parser(tokens)
                 fields.Add(new FieldSyntax(field, ParseType(), visibility));
                 TryRead(TokenKind.Semicolon);
             }
-            else if (constructor is null && TryRead(TokenKind.Keyword, "init"))
+            else if (TryRead(TokenKind.Keyword, "init"))
             {
-                constructor = ParseConstructor();
+                constructors.Add(ParseConstructor());
             }
             else
             {
-                throw Unexpected(constructor is null ? "a field, 'fn', 'init', or '}'" : "a field, 'fn', or '}'");
+                throw Unexpected("a field, 'fn', 'init', or '}'");
             }
         }
 
-        return new AggregateSyntax(name, isStruct, bases, fields, constructor, methods);
+        return new AggregateSyntax(name, isStruct, bases, fields, constructors.FirstOrDefault(), methods,
+            typeParams, constraints, isRefStruct, constructors);
     }
 
     private InterfaceSyntax ParseInterface()
     {
         var name = Expect(TokenKind.Identifier);
+        var typeParams = ParseOptionalTypeParameters();
+        var constraints = ParseWhereConstraints();
         Expect(TokenKind.LeftBrace, "{");
         var methods = new List<InterfaceMethodSyntax>();
         while (!TryRead(TokenKind.RightBrace))
         {
+            var isConst = TryRead(TokenKind.Keyword, "const");
             Expect(TokenKind.Keyword, "fn");
             var method = Expect(TokenKind.Identifier);
+            var methodTypeParams = ParseOptionalTypeParameters();
             var parameters = ParseParameters();
             TypeSyntax? result = TryRead(TokenKind.Colon) ? ParseType() : null;
+            var methodConstraints = ParseWhereConstraints();
             Expect(TokenKind.Semicolon, ";");
-            methods.Add(new InterfaceMethodSyntax(method, parameters, result));
+            methods.Add(new InterfaceMethodSyntax(method, parameters, result, methodTypeParams, methodConstraints, isConst));
         }
-        return new InterfaceSyntax(name, methods);
+        return new InterfaceSyntax(name, methods, typeParams, constraints);
+    }
+
+    private IReadOnlyList<Token> ParseOptionalTypeParameters()
+    {
+        if (!TryRead(TokenKind.Operator, "<"))
+            return [];
+        var list = new List<Token>();
+        do
+            list.Add(Expect(TokenKind.Identifier));
+        while (TryRead(TokenKind.Comma));
+        Expect(TokenKind.Operator, ">");
+        return list;
+    }
+
+    private IReadOnlyList<TypeConstraintSyntax> ParseWhereConstraints()
+    {
+        var result = new List<TypeConstraintSyntax>();
+        while (TryRead(TokenKind.Keyword, "where"))
+        {
+            var typeParam = Expect(TokenKind.Identifier);
+            Expect(TokenKind.Colon, ":");
+            var items = new List<ConstraintItemSyntax>();
+            do
+            {
+                if (Peek() is { Kind: TokenKind.Keyword, Text: "class" } cls)
+                {
+                    Read();
+                    items.Add(new ConstraintItemSyntax(ConstraintKind.Class, cls, null));
+                }
+                else if (Peek() is { Kind: TokenKind.Keyword, Text: "struct" } str)
+                {
+                    Read();
+                    items.Add(new ConstraintItemSyntax(ConstraintKind.Struct, str, null));
+                }
+                else if (Peek() is { Kind: TokenKind.Keyword, Text: "new" } nw)
+                {
+                    Read();
+                    if (TryRead(TokenKind.LeftParenthesis))
+                        Expect(TokenKind.RightParenthesis, ")");
+                    items.Add(new ConstraintItemSyntax(ConstraintKind.New, nw, null));
+                }
+                else
+                {
+                    var type = ParseType();
+                    items.Add(new ConstraintItemSyntax(ConstraintKind.Type, type.Name.First, type));
+                }
+            }
+            while (TryRead(TokenKind.Comma));
+            result.Add(new TypeConstraintSyntax(typeParam, items));
+        }
+        return result;
+    }
+
+    private IReadOnlyList<TypeSyntax> ParseTypeArguments()
+    {
+        Expect(TokenKind.Operator, "<");
+        var args = new List<TypeSyntax>();
+        do
+            args.Add(ParseType());
+        while (TryRead(TokenKind.Comma));
+        Expect(TokenKind.Operator, ">");
+        return args;
+    }
+
+    private bool TryParseExpressionTypeArguments(out IReadOnlyList<TypeSyntax>? args)
+    {
+        args = null;
+        if (Peek() is not { Kind: TokenKind.Operator, Text: "<" })
+            return false;
+
+        Mark();
+        try
+        {
+            var parsed = ParseTypeArguments();
+            if (Peek() is { Kind: TokenKind.LeftParenthesis or TokenKind.Dot })
+            {
+                Commit();
+                args = parsed;
+                return true;
+            }
+            Rewind();
+            return false;
+        }
+        catch (ParseException)
+        {
+            Rewind();
+            return false;
+        }
     }
 
     private EnumSyntax ParseEnum()
@@ -277,6 +394,12 @@ public sealed class KernParser(ITokenStream tokens) : Parser(tokens)
     private ExpressionSyntax ParseNamedExpression(Token first, int depth)
     {
         var name = ParseName(first);
+        if (TryParseExpressionTypeArguments(out var typeArgs))
+        {
+            if (Peek() is { Kind: TokenKind.LeftParenthesis })
+                return new CallSyntax(name, ParseArguments(depth), typeArgs);
+            return new GenericNameSyntax(name, typeArgs!);
+        }
         return Peek() is { Kind: TokenKind.LeftParenthesis } ? ParseCall(name, depth) : new NameSyntax(name);
     }
 
@@ -299,7 +422,38 @@ public sealed class KernParser(ITokenStream tokens) : Parser(tokens)
 
     private TypeSyntax ParseType()
     {
+        var isByRef = TryRead(TokenKind.Keyword, "ref");
+        var isConst = TryRead(TokenKind.Keyword, "const");
+
+        if (Peek() is { Kind: TokenKind.LeftParenthesis } open)
+        {
+            Read();
+            var paramTypes = new List<TypeSyntax>();
+            if (!TryRead(TokenKind.RightParenthesis))
+            {
+                do
+                    paramTypes.Add(ParseType());
+                while (TryRead(TokenKind.Comma));
+                Expect(TokenKind.RightParenthesis, ")");
+            }
+            Expect(TokenKind.Arrow, "->");
+            TypeSyntax? retType = null;
+            if (!TryRead(TokenKind.Identifier, "void"))
+                retType = ParseType();
+            var fnNullable = TryRead(TokenKind.Question);
+            return new TypeSyntax(new QualifiedName(open, []), 0, fnNullable, false)
+            {
+                IsConst = isConst,
+                IsByRef = isByRef,
+                FunctionParameters = paramTypes,
+                FunctionReturnBox = retType is { } r ? new TypeSyntaxBox(r) : null,
+            };
+        }
+
         var name = ParseName(Expect(TokenKind.Identifier));
+        IReadOnlyList<TypeSyntax>? typeArgs = null;
+        if (Peek() is { Kind: TokenKind.Operator, Text: "<" })
+            typeArgs = ParseTypeArguments();
         var elementNullable = TryRead(TokenKind.Question);
         var arrayDepth = 0;
         var arrayNullable = false;
@@ -312,15 +466,18 @@ public sealed class KernParser(ITokenStream tokens) : Parser(tokens)
             arrayNullable = TryRead(TokenKind.Question);
         }
         return arrayDepth == 0
-            ? new TypeSyntax(name, 0, elementNullable, false)
-            : new TypeSyntax(name, arrayDepth, arrayNullable, elementNullable);
+            ? new TypeSyntax(name, 0, elementNullable, false) { TypeArguments = typeArgs, IsConst = isConst, IsByRef = isByRef }
+            : new TypeSyntax(name, arrayDepth, arrayNullable, elementNullable) { TypeArguments = typeArgs, IsConst = isConst, IsByRef = isByRef };
     }
 
     private ExpressionSyntax ParseNew(int depth)
     {
         var name = ParseName(Expect(TokenKind.Identifier));
+        IReadOnlyList<TypeSyntax>? typeArgs = null;
+        if (Peek() is { Kind: TokenKind.Operator, Text: "<" })
+            typeArgs = ParseTypeArguments();
         if (!TryRead(TokenKind.LeftBracket))
-            return new NewSyntax(name, ParseArguments(depth));
+            return new NewSyntax(name, ParseArguments(depth), typeArgs);
 
         var length = ParseExpression(depth: depth + 1);
         Expect(TokenKind.RightBracket, "]");
@@ -329,11 +486,11 @@ public sealed class KernParser(ITokenStream tokens) : Parser(tokens)
         {
             Read();
             if (!TryRead(TokenKind.RightBracket))
-                return ParseIndex(new NewArraySyntax(name, arrayDepth, length), opening, depth);
+                return ParseIndex(new NewArraySyntax(name, arrayDepth, length, typeArgs), opening, depth);
             if (++arrayDepth > MaxArrayDepth)
                 throw Unexpected("a type within the array nesting limit");
         }
-        return new NewArraySyntax(name, arrayDepth, length);
+        return new NewArraySyntax(name, arrayDepth, length, typeArgs);
     }
 
     private IndexSyntax ParseIndex(ExpressionSyntax receiver, Token opening, int depth)
@@ -345,8 +502,13 @@ public sealed class KernParser(ITokenStream tokens) : Parser(tokens)
 
     private ExpressionSyntax ParsePostfix(ExpressionSyntax receiver, int depth)
     {
-        while (Peek() is { Kind: TokenKind.Dot or TokenKind.LeftBracket } postfix)
+        while (Peek() is { Kind: TokenKind.Dot or TokenKind.LeftBracket or TokenKind.LeftParenthesis } postfix)
         {
+            if (postfix.Kind == TokenKind.LeftParenthesis)
+            {
+                receiver = new InvokeSyntax(receiver, postfix, ParseArguments(depth));
+                continue;
+            }
             Read();
             if (postfix.Kind == TokenKind.LeftBracket)
             {
@@ -355,8 +517,11 @@ public sealed class KernParser(ITokenStream tokens) : Parser(tokens)
             }
 
             var member = Expect(TokenKind.Identifier);
+            IReadOnlyList<TypeSyntax>? typeArgs = null;
+            if (TryParseExpressionTypeArguments(out var parsedArgs))
+                typeArgs = parsedArgs;
             receiver = Peek() is { Kind: TokenKind.LeftParenthesis }
-                ? new MemberCallSyntax(receiver, member, ParseArguments(depth))
+                ? new MemberCallSyntax(receiver, member, ParseArguments(depth), typeArgs)
                 : new FieldAccessSyntax(receiver, member);
         }
 
@@ -388,7 +553,12 @@ public sealed class KernParser(ITokenStream tokens) : Parser(tokens)
             throw Unexpected("an expression within the nesting limit");
 
         ExpressionSyntax left;
-        if (Peek() is { Kind: TokenKind.Operator, Text: "+" or "-" or "!" } unary)
+        if (Peek() is { Kind: TokenKind.Keyword, Text: "ref" } refKw)
+        {
+            Read();
+            left = new RefSyntax(refKw, ParseExpression(7, depth + 1));
+        }
+        else if (Peek() is { Kind: TokenKind.Operator, Text: "+" or "-" or "!" } unary)
         {
             Read();
             left = new UnarySyntax(unary, ParseExpression(7, depth + 1));
@@ -460,16 +630,26 @@ public sealed record CompilationUnitSyntax(IReadOnlyList<FunctionSyntax> Functio
     ModuleDeclarationSyntax? Module = null, IReadOnlyList<ImportSyntax>? Imports = null);
 public sealed record ModuleDeclarationSyntax(Token Keyword, QualifiedName Name);
 public sealed record ImportSyntax(Token Keyword, QualifiedName Target, Token? Alias);
+public enum ConstraintKind { Class, Struct, New, Type }
+public sealed record ConstraintItemSyntax(ConstraintKind Kind, Token Token, TypeSyntax? Type);
+public sealed record TypeConstraintSyntax(Token TypeParameter, IReadOnlyList<ConstraintItemSyntax> Constraints);
+
 public sealed record FunctionSyntax(Token Name, IReadOnlyList<ParameterSyntax> Parameters, TypeSyntax? ReturnType,
-    IReadOnlyList<StatementSyntax> Body);
-public sealed record AggregateSyntax(Token Name, bool IsStruct, IReadOnlyList<QualifiedName> Bases, IReadOnlyList<FieldSyntax> Fields, ConstructorSyntax? Constructor,
-    IReadOnlyList<MethodSyntax> Methods);
+    IReadOnlyList<StatementSyntax> Body, IReadOnlyList<Token>? TypeParameters = null,
+    IReadOnlyList<TypeConstraintSyntax>? Constraints = null, ParameterSyntax? Receiver = null, bool IsConst = false);
+public sealed record AggregateSyntax(Token Name, bool IsStruct, IReadOnlyList<TypeSyntax> Bases, IReadOnlyList<FieldSyntax> Fields,
+    ConstructorSyntax? Constructor, IReadOnlyList<MethodSyntax> Methods,
+    IReadOnlyList<Token>? TypeParameters = null, IReadOnlyList<TypeConstraintSyntax>? Constraints = null,
+    bool IsRefStruct = false, IReadOnlyList<ConstructorSyntax>? Constructors = null);
 public sealed record EnumSyntax(Token Name, IReadOnlyList<EnumMemberSyntax> Members);
 public sealed record EnumMemberSyntax(Token Name, Token? Value, bool Negative);
-public sealed record InterfaceSyntax(Token Name, IReadOnlyList<InterfaceMethodSyntax> Methods);
-public sealed record InterfaceMethodSyntax(Token Name, IReadOnlyList<ParameterSyntax> Parameters, TypeSyntax? ReturnType);
+public sealed record InterfaceSyntax(Token Name, IReadOnlyList<InterfaceMethodSyntax> Methods,
+    IReadOnlyList<Token>? TypeParameters = null, IReadOnlyList<TypeConstraintSyntax>? Constraints = null);
+public sealed record InterfaceMethodSyntax(Token Name, IReadOnlyList<ParameterSyntax> Parameters, TypeSyntax? ReturnType,
+    IReadOnlyList<Token>? TypeParameters = null, IReadOnlyList<TypeConstraintSyntax>? Constraints = null, bool IsConst = false);
 public sealed record MethodSyntax(Token Name, IReadOnlyList<ParameterSyntax> Parameters, TypeSyntax? ReturnType,
-    MemberVisibility Visibility, MethodDispatch Dispatch, IReadOnlyList<StatementSyntax> Body);
+    MemberVisibility Visibility, MethodDispatch Dispatch, IReadOnlyList<StatementSyntax> Body,
+    IReadOnlyList<Token>? TypeParameters = null, IReadOnlyList<TypeConstraintSyntax>? Constraints = null, bool IsConst = false);
 public sealed record ConstructorSyntax(IReadOnlyList<ParameterSyntax> Parameters, BaseInitializerSyntax? BaseInitializer,
     IReadOnlyList<StatementSyntax> Body);
 public sealed record ParameterSyntax(Token Name, TypeSyntax Type);
@@ -496,31 +676,57 @@ public abstract record ExpressionSyntax(Token Token)
 
 public sealed record AtomSyntax(Token Token) : ExpressionSyntax(Token);
 public sealed record NameSyntax(QualifiedName Name) : ExpressionSyntax(Name.First);
+public sealed record GenericNameSyntax(QualifiedName Name, IReadOnlyList<TypeSyntax> TypeArguments) : ExpressionSyntax(Name.First);
 public sealed record FieldAccessSyntax(ExpressionSyntax Receiver, Token Field) : ExpressionSyntax(Field);
 public sealed record IndexSyntax(ExpressionSyntax Receiver, Token Opening, ExpressionSyntax Index) : ExpressionSyntax(Opening);
-public sealed record NewArraySyntax(QualifiedName Element, int ArrayDepth, ExpressionSyntax Length) : ExpressionSyntax(Element.First);
+public sealed record NewArraySyntax(QualifiedName Element, int ArrayDepth, ExpressionSyntax Length,
+    IReadOnlyList<TypeSyntax>? TypeArguments = null) : ExpressionSyntax(Element.First);
 public abstract record InvocationSyntax(Token Token, IReadOnlyList<ExpressionSyntax> Arguments) : ExpressionSyntax(Token);
-public sealed record CallSyntax(QualifiedName Callee, IReadOnlyList<ExpressionSyntax> Arguments) : InvocationSyntax(Callee.First, Arguments);
-public sealed record NewSyntax(QualifiedName ClassName, IReadOnlyList<ExpressionSyntax> Arguments)
-    : InvocationSyntax(ClassName.First, Arguments);
-public sealed record MemberCallSyntax(ExpressionSyntax Receiver, Token Method, IReadOnlyList<ExpressionSyntax> Arguments)
-    : InvocationSyntax(Method, Arguments);
+public sealed record CallSyntax(QualifiedName Callee, IReadOnlyList<ExpressionSyntax> Arguments,
+    IReadOnlyList<TypeSyntax>? TypeArguments = null) : InvocationSyntax(Callee.First, Arguments);
+public sealed record NewSyntax(QualifiedName ClassName, IReadOnlyList<ExpressionSyntax> Arguments,
+    IReadOnlyList<TypeSyntax>? TypeArguments = null) : InvocationSyntax(ClassName.First, Arguments);
+public sealed record MemberCallSyntax(ExpressionSyntax Receiver, Token Method, IReadOnlyList<ExpressionSyntax> Arguments,
+    IReadOnlyList<TypeSyntax>? TypeArguments = null) : InvocationSyntax(Method, Arguments);
+public sealed record InvokeSyntax(ExpressionSyntax Target, Token OpenParen, IReadOnlyList<ExpressionSyntax> Arguments)
+    : InvocationSyntax(OpenParen, Arguments);
 public sealed record UnarySyntax(Token Token, ExpressionSyntax Operand) : ExpressionSyntax(Token);
+public sealed record RefSyntax(Token Keyword, ExpressionSyntax Operand) : ExpressionSyntax(Keyword);
 public sealed record BinarySyntax(ExpressionSyntax Left, Token Token, ExpressionSyntax Right) : ExpressionSyntax(Token);
 public sealed record CastSyntax(ExpressionSyntax Operand, Token Keyword, TypeSyntax TargetType) : ExpressionSyntax(Keyword);
 
+public sealed record TypeSyntaxBox(TypeSyntax Value);
+
 public readonly record struct TypeSyntax(QualifiedName Name, int ArrayDepth, bool IsNullable = false, bool ElementIsNullable = false)
 {
+    public IReadOnlyList<TypeSyntax>? TypeArguments { get; init; }
+    public bool IsConst { get; init; }
+    public bool IsByRef { get; init; }
+    public IReadOnlyList<TypeSyntax>? FunctionParameters { get; init; }
+    public TypeSyntaxBox? FunctionReturnBox { get; init; }
+    public TypeSyntax? FunctionReturn => FunctionReturnBox?.Value;
+    public bool IsFunctionType => FunctionParameters is not null;
+
     public override string ToString()
     {
+        var prefix = (IsByRef ? "ref " : "") + (IsConst ? "const " : "");
+        if (FunctionParameters is { } fnParams)
+        {
+            var args = string.Join(", ", fnParams);
+            var ret = FunctionReturn?.ToString() ?? "void";
+            var fnText = $"({args}) -> {ret}";
+            return prefix + (IsNullable ? fnText + "?" : fnText);
+        }
         var text = Name.ToString();
+        if (TypeArguments is { Count: > 0 } typeArgs)
+            text += "<" + string.Join(", ", typeArgs) + ">";
         if (ArrayDepth > 0)
         {
             if (ElementIsNullable)
                 text += "?";
             text += string.Concat(Enumerable.Repeat("[]", ArrayDepth));
         }
-        return IsNullable ? text + "?" : text;
+        return prefix + (IsNullable ? text + "?" : text);
     }
 }
 

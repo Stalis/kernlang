@@ -8,15 +8,17 @@ namespace Kern.Compiler;
 public abstract class IlEmitter
 {
     private static readonly Assembly runtimeContract = Assembly.Load("System.Runtime");
+    private static readonly Assembly collectionsContract = Assembly.Load("System.Collections");
     private const string CorePublicKeyTokenHex = "B03F5F7F11D50A3A";
 
     private readonly MetadataBuilder metadata = new();
     private readonly Dictionary<AssemblyKey, AssemblyReferenceHandle> assemblyReferences = new();
     private readonly Dictionary<TypeKey, TypeReferenceHandle> typeReferences = new();
     private readonly Dictionary<SlotType, TypeSpecificationHandle> typeSpecifications = new();
-    private readonly Dictionary<FieldInfo, MemberReferenceHandle> fieldReferences = new();
-    private readonly Dictionary<ConstructorInfo, MemberReferenceHandle> constructorReferences = new();
-    private readonly Dictionary<MethodInfo, MemberReferenceHandle> methodReferences = new();
+    private readonly Dictionary<(EntityHandle, string, string), MemberReferenceHandle> genericMemberRefs = new();
+    private readonly Dictionary<(Type, FieldInfo), MemberReferenceHandle> fieldReferences = new();
+    private readonly Dictionary<(Type, ConstructorInfo), MemberReferenceHandle> constructorReferences = new();
+    private readonly Dictionary<(Type, MethodInfo), MemberReferenceHandle> methodReferences = new();
     private readonly Dictionary<(SlotType, string), MemberReferenceHandle> nullableMembers = new();
     private readonly BlobBuilder bodies = new();
     private readonly MethodBodyStreamEncoder bodyEncoder;
@@ -27,35 +29,27 @@ public abstract class IlEmitter
     private MethodDefinitionHandle nullableByteCtor;
     private MethodDefinitionHandle nullableByteArrayCtor;
     private MethodDefinitionHandle nullableContextByteCtor;
+    private MethodDefinitionHandle isByRefLikeCtor;
+    private MethodDefinitionHandle isReadOnlyCtor;
+    private MethodDefinitionHandle constAttrCtor;
     private bool nullableAttributesEmitted;
+    private bool isByRefLikeEmitted;
+    private bool isReadOnlyEmitted;
+    private bool constAttrEmitted;
+
     private readonly List<(EntityHandle Parent, byte[] Flags)> pendingNullableAttributes = [];
     private readonly List<(EntityHandle Parent, byte Flag)> pendingNullableContextAttributes = [];
+    private readonly List<EntityHandle> pendingIsByRefLike = [];
+    private readonly List<EntityHandle> pendingIsReadOnly = [];
+    private readonly List<EntityHandle> pendingConstAttributes = [];
+    private readonly List<(EntityHandle Owner, int Index, string Name, GenericParameterAttributes Attributes, SlotType[] Constraints)> pendingGenericParams = [];
 
     private readonly record struct AssemblyKey(string Name, Version? Version, string? Culture, string? PublicKeyToken);
     private readonly record struct TypeKey(AssemblyKey Assembly, string Namespace, string Name, string? DeclaringFullName);
 
     protected IlEmitter(string assemblyName, bool library)
+        : this(assemblyName, library, customDefaultModule: false)
     {
-        bodyEncoder = new MethodBodyStreamEncoder(bodies);
-        metadata.AddModule(0, metadata.GetOrAddString(assemblyName + ".dll"), metadata.GetOrAddGuid(Guid.NewGuid()), default, default);
-        metadata.AddAssembly(metadata.GetOrAddString(assemblyName), new Version(1, 0, 0, 0), default, default, 0, AssemblyHashAlgorithm.None);
-
-        var firstField = MetadataTokens.FieldDefinitionHandle(1);
-        var firstMethod = MetadataTokens.MethodDefinitionHandle(1);
-        metadata.AddTypeDefinition(0, default, metadata.GetOrAddString("<Module>"), default, firstField, firstMethod);
-        voidSignature = MethodSignature(null, []);
-        var moduleAttributes = TypeAttributes.Abstract | TypeAttributes.Sealed;
-        if (library)
-        {
-            metadata.AddTypeDefinition(moduleAttributes | TypeAttributes.Public,
-                metadata.GetOrAddString("Kern"), metadata.GetOrAddString(assemblyName),
-                ReferenceType(typeof(object)), firstField, firstMethod);
-        }
-        else
-        {
-            metadata.AddTypeDefinition(moduleAttributes, default, metadata.GetOrAddString("<KernProgram>"),
-                ReferenceType(typeof(object)), firstField, firstMethod);
-        }
     }
 
     protected IlEmitter(string assemblyName, bool library, bool customDefaultModule)
@@ -79,9 +73,6 @@ public abstract class IlEmitter
 
     protected TypeDefinitionHandle GetNextTypeDefinition(int offset = 0) =>
         MetadataTokens.TypeDefinitionHandle(metadata.GetRowCount(TableIndex.TypeDef) + offset + 1);
-
-    protected int GetCurrentFieldCount() => metadata.GetRowCount(TableIndex.Field);
-    protected int GetCurrentMethodCount() => metadata.GetRowCount(TableIndex.MethodDef);
 
     protected void DefineStaticClass(string? @namespace, string name, bool isPublic, MethodDefinitionHandle firstMethod, FieldDefinitionHandle firstField)
     {
@@ -144,6 +135,14 @@ public abstract class IlEmitter
     protected void RecordNullableContextAttribute(EntityHandle parent, byte flag) =>
         pendingNullableContextAttributes.Add((parent, flag));
 
+    protected void RecordIsByRefLike(EntityHandle target) => pendingIsByRefLike.Add(target);
+    protected void RecordIsReadOnly(EntityHandle target) => pendingIsReadOnly.Add(target);
+    protected void RecordConstAttribute(EntityHandle target) => pendingConstAttributes.Add(target);
+
+    protected void RecordGenericParameter(EntityHandle owner, int index, string name,
+        GenericParameterAttributes attributes, SlotType[] constraints) =>
+        pendingGenericParams.Add((owner, index, name, attributes, constraints));
+
     protected void CallBaseConstructor(InstructionEncoder il, EntityHandle baseConstructor)
     {
         if (!baseConstructor.IsNil)
@@ -161,6 +160,9 @@ public abstract class IlEmitter
 
     protected TypeReferenceHandle ReferenceType(Type type)
     {
+        if (type.IsGenericType && !type.IsGenericTypeDefinition)
+            type = type.GetGenericTypeDefinition();
+
         if (type.IsNested && type.DeclaringType is { } declaring)
         {
             var declaringHandle = ReferenceType(declaring);
@@ -193,7 +195,16 @@ public abstract class IlEmitter
         var name = assembly.GetName();
         if (name.Name == "System.Private.CoreLib" ||
             (name.Name == "System.Runtime" && TokenHex(name) == CorePublicKeyTokenHex))
+        {
+            if (type.FullName is { } full)
+            {
+                if (runtimeContract.GetType(full) is not null)
+                    return runtimeContract;
+                if (collectionsContract.GetType(full) is not null)
+                    return collectionsContract;
+            }
             return runtimeContract;
+        }
         return assembly;
     }
 
@@ -224,25 +235,40 @@ public abstract class IlEmitter
         return handle;
     }
 
-    protected MemberReferenceHandle ReferenceField(FieldInfo field)
+    protected MemberReferenceHandle ReferenceField(FieldInfo field, SlotType? receiverSlot = null)
     {
-        if (fieldReferences.TryGetValue(field, out var reference))
+        var declaring = field.DeclaringType!;
+        var key = (declaring, field);
+        if (receiverSlot is null && fieldReferences.TryGetValue(key, out var reference))
             return reference;
 
+        var parent = receiverSlot is { GenericArguments.Length: > 0 } spec
+            ? (EntityHandle)ReferenceTypeSpecification(spec)
+            : ReferenceType(declaring);
+        var openField = declaring.IsGenericType && !declaring.IsGenericTypeDefinition
+            ? declaring.GetGenericTypeDefinition().GetField(field.Name, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static) ?? field
+            : field;
         var signature = new BlobBuilder();
-        EncodeClrType(new BlobEncoder(signature).FieldSignature(), field.FieldType);
-        reference = metadata.AddMemberReference(ReferenceType(field.DeclaringType!), metadata.GetOrAddString(field.Name),
+        EncodeClrType(new BlobEncoder(signature).FieldSignature(), openField.FieldType);
+        reference = metadata.AddMemberReference(parent, metadata.GetOrAddString(field.Name),
             metadata.GetOrAddBlob(signature));
-        fieldReferences.Add(field, reference);
+        if (receiverSlot is null)
+            fieldReferences.Add(key, reference);
         return reference;
     }
 
-    protected MemberReferenceHandle ReferenceConstructor(ConstructorInfo constructor)
+    protected MemberReferenceHandle ReferenceConstructor(ConstructorInfo constructor, SlotType? receiverSlot = null)
     {
-        if (constructorReferences.TryGetValue(constructor, out var reference))
+        var declaring = constructor.DeclaringType!;
+        var key = (declaring, constructor);
+        if (receiverSlot is null && constructorReferences.TryGetValue(key, out var reference))
             return reference;
 
-        var parameters = constructor.GetParameters();
+        var parent = receiverSlot is { GenericArguments.Length: > 0 } spec
+            ? (EntityHandle)ReferenceTypeSpecification(spec)
+            : ReferenceType(declaring);
+        var openCtor = FindOpenConstructor(constructor);
+        var parameters = openCtor.GetParameters();
         var signature = new BlobBuilder();
         new BlobEncoder(signature).MethodSignature(isInstanceMethod: true)
             .Parameters(parameters.Length, out var returnType, out var paramEncoder);
@@ -250,32 +276,113 @@ public abstract class IlEmitter
         foreach (var parameter in parameters)
             EncodeClrType(paramEncoder.AddParameter().Type(), parameter.ParameterType);
 
-        reference = metadata.AddMemberReference(ReferenceType(constructor.DeclaringType!), metadata.GetOrAddString(".ctor"),
+        reference = metadata.AddMemberReference(parent, metadata.GetOrAddString(".ctor"),
             metadata.GetOrAddBlob(signature));
-        constructorReferences.Add(constructor, reference);
+        if (receiverSlot is null)
+            constructorReferences.Add(key, reference);
         return reference;
     }
 
-    protected MemberReferenceHandle ReferenceMethod(MethodInfo method)
+    protected MemberReferenceHandle ReferenceMethod(MethodInfo method, SlotType? receiverSlot = null)
     {
-        if (methodReferences.TryGetValue(method, out var reference))
+        if (method.IsGenericMethod && !method.IsGenericMethodDefinition)
+            method = method.GetGenericMethodDefinition();
+        var declaring = method.DeclaringType!;
+        var key = (declaring, method);
+        if (receiverSlot is null && methodReferences.TryGetValue(key, out var reference))
             return reference;
 
-        var parameters = method.GetParameters();
+        var parent = receiverSlot is { GenericArguments.Length: > 0 } spec
+            ? (EntityHandle)ReferenceTypeSpecification(spec)
+            : ReferenceType(declaring);
+        var openMethod = FindOpenMethod(method);
+        var parameters = openMethod.GetParameters();
+        var genericParamCount = openMethod.IsGenericMethodDefinition ? openMethod.GetGenericArguments().Length : 0;
         var signature = new BlobBuilder();
-        new BlobEncoder(signature).MethodSignature(isInstanceMethod: !method.IsStatic)
+        new BlobEncoder(signature).MethodSignature(isInstanceMethod: !openMethod.IsStatic, genericParameterCount: genericParamCount)
             .Parameters(parameters.Length, out var returnType, out var paramEncoder);
-        if (IsClrVoid(method.ReturnType))
+        if (IsClrVoid(openMethod.ReturnType))
             returnType.Void();
         else
-            EncodeClrType(returnType.Type(), method.ReturnType);
+            EncodeClrType(returnType.Type(), openMethod.ReturnType);
         foreach (var parameter in parameters)
             EncodeClrType(paramEncoder.AddParameter().Type(), parameter.ParameterType);
 
-        reference = metadata.AddMemberReference(ReferenceType(method.DeclaringType!), metadata.GetOrAddString(method.Name),
+        reference = metadata.AddMemberReference(parent, metadata.GetOrAddString(openMethod.Name),
             metadata.GetOrAddBlob(signature));
-        methodReferences.Add(method, reference);
+        if (receiverSlot is null)
+            methodReferences.Add(key, reference);
         return reference;
+    }
+
+    protected MemberReferenceHandle ReferenceMemberOnTypeSpec(SlotType ownerSpec, string name, bool isInstance,
+        int genericParamCount, IReadOnlyList<ParameterSlot> parameters, SlotType? result)
+    {
+        var specHandle = ReferenceTypeSpecification(ownerSpec);
+        var sig = DefinedMethodSignature(parameters, result, isInstance, genericParamCount);
+        var sigKey = $"{isInstance}:{genericParamCount}:{parameters.Count}:{result?.ToString()}";
+        var key = ((EntityHandle)specHandle, name, sigKey);
+        if (!genericMemberRefs.TryGetValue(key, out var handle))
+        {
+            handle = metadata.AddMemberReference(specHandle, metadata.GetOrAddString(name), sig);
+            genericMemberRefs.Add(key, handle);
+        }
+        return handle;
+    }
+
+    protected MemberReferenceHandle ReferenceFieldOnTypeSpec(SlotType ownerSpec, string name, SlotType fieldType)
+    {
+        var specHandle = ReferenceTypeSpecification(ownerSpec);
+        var key = ((EntityHandle)specHandle, "F:" + name, fieldType.ToString());
+        if (!genericMemberRefs.TryGetValue(key, out var handle))
+        {
+            var sig = new BlobBuilder();
+            EncodeSlot(new BlobEncoder(sig).FieldSignature(), fieldType);
+            handle = metadata.AddMemberReference(specHandle, metadata.GetOrAddString(name), metadata.GetOrAddBlob(sig));
+            genericMemberRefs.Add(key, handle);
+        }
+        return handle;
+    }
+
+    protected MethodSpecificationHandle ReferenceMethodSpecification(EntityHandle method, ReadOnlySpan<SlotType> typeArguments)
+    {
+        var blob = new BlobBuilder();
+        var encoder = new BlobEncoder(blob).MethodSpecificationSignature(typeArguments.Length);
+        foreach (var arg in typeArguments)
+            EncodeSlot(encoder.AddArgument(), arg);
+        return metadata.AddMethodSpecification(method, metadata.GetOrAddBlob(blob));
+    }
+
+    private static ConstructorInfo FindOpenConstructor(ConstructorInfo constructor)
+    {
+        var declaring = constructor.DeclaringType!;
+        if (!declaring.IsGenericType || declaring.IsGenericTypeDefinition)
+            return constructor;
+        var def = declaring.GetGenericTypeDefinition();
+        var targetParams = constructor.GetParameters();
+        foreach (var candidate in def.GetConstructors(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance))
+        {
+            var candParams = candidate.GetParameters();
+            if (candParams.Length != targetParams.Length)
+                continue;
+            if (candidate.MetadataToken == constructor.MetadataToken)
+                return candidate;
+        }
+        return constructor;
+    }
+
+    private static MethodInfo FindOpenMethod(MethodInfo method)
+    {
+        var declaring = method.DeclaringType!;
+        if (!declaring.IsGenericType || declaring.IsGenericTypeDefinition)
+            return method;
+        var def = declaring.GetGenericTypeDefinition();
+        foreach (var candidate in def.GetMethods(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static))
+        {
+            if (candidate.MetadataToken == method.MetadataToken)
+                return candidate;
+        }
+        return method;
     }
 
     protected MemberReferenceHandle ReferenceNullableConstructor(SlotType inner) =>
@@ -319,7 +426,7 @@ public abstract class IlEmitter
             if (withDefault)
                 p.AddParameter().Type().GenericTypeParameter(0);
             return metadata.GetOrAddBlob(sig);
-        }, withDefault ? "GetValueOrDefault" : "GetValueOrDefault");
+        }, "GetValueOrDefault");
 
     private MemberReferenceHandle GetNullableMember(SlotType inner, string keyName, Func<BlobHandle> buildSignature, string? memberName = null)
     {
@@ -327,7 +434,7 @@ public abstract class IlEmitter
         if (nullableMembers.TryGetValue(key, out var handle))
             return handle;
 
-        var nullableSlot = inner with { IsNullableValueType = true, ArrayDepth = 0 };
+        var nullableSlot = inner with { IsNullableValueType = true, ArrayDepth = 0, IsByRef = false };
         var spec = ReferenceTypeSpecification(nullableSlot);
         handle = metadata.AddMemberReference(spec, metadata.GetOrAddString(memberName ?? keyName), buildSignature());
         nullableMembers.Add(key, handle);
@@ -348,25 +455,69 @@ public abstract class IlEmitter
 
     protected void LoadString(InstructionEncoder il, string value) => il.LoadString(metadata.GetOrAddUserString(value));
 
-    protected readonly record struct SlotType(PrimitiveTypeCode Primitive, EntityHandle Handle, bool IsValueType = false,
-        int ArrayDepth = 0, bool IsNullableValueType = false);
+    protected readonly record struct SlotType(
+        PrimitiveTypeCode Primitive,
+        EntityHandle Handle,
+        bool IsValueType = false,
+        int ArrayDepth = 0,
+        bool IsNullableValueType = false,
+        bool IsByRef = false,
+        int? TypeParameterIndex = null,
+        int? MethodParameterIndex = null,
+        SlotType[]? GenericArguments = null)
+    {
+        public bool Equals(SlotType other)
+        {
+            if (Primitive != other.Primitive || Handle != other.Handle || IsValueType != other.IsValueType ||
+                ArrayDepth != other.ArrayDepth || IsNullableValueType != other.IsNullableValueType ||
+                IsByRef != other.IsByRef || TypeParameterIndex != other.TypeParameterIndex ||
+                MethodParameterIndex != other.MethodParameterIndex)
+                return false;
+            var a = GenericArguments?.Length ?? 0;
+            var b = other.GenericArguments?.Length ?? 0;
+            if (a != b) return false;
+            for (var i = 0; i < a; i++)
+                if (!GenericArguments![i].Equals(other.GenericArguments![i])) return false;
+            return true;
+        }
+
+        public override int GetHashCode()
+        {
+            var hash = new HashCode();
+            hash.Add(Primitive);
+            hash.Add(Handle);
+            hash.Add(IsValueType);
+            hash.Add(ArrayDepth);
+            hash.Add(IsNullableValueType);
+            hash.Add(IsByRef);
+            hash.Add(TypeParameterIndex);
+            hash.Add(MethodParameterIndex);
+            if (GenericArguments is not null)
+                foreach (var arg in GenericArguments)
+                    hash.Add(arg);
+            return hash.ToHashCode();
+        }
+    }
+
     protected readonly record struct ParameterSlot(string Name, SlotType Type);
 
     protected TypeSpecificationHandle ReferenceTypeSpecification(SlotType type)
     {
-        if (!typeSpecifications.TryGetValue(type, out var reference))
+        var key = type with { IsByRef = false };
+        if (!typeSpecifications.TryGetValue(key, out var reference))
         {
             var signature = new BlobBuilder();
-            EncodeSlot(new BlobEncoder(signature).TypeSpecificationSignature(), type);
+            EncodeSlot(new BlobEncoder(signature).TypeSpecificationSignature(), key);
             reference = metadata.AddTypeSpecification(metadata.GetOrAddBlob(signature));
-            typeSpecifications.Add(type, reference);
+            typeSpecifications.Add(key, reference);
         }
         return reference;
     }
 
     protected EntityHandle GetSlotToken(SlotType slot)
     {
-        if (slot.ArrayDepth > 0 || slot.IsNullableValueType)
+        if (slot.ArrayDepth > 0 || slot.IsNullableValueType || slot.GenericArguments is { Length: > 0 } ||
+            slot.TypeParameterIndex is not null || slot.MethodParameterIndex is not null)
             return ReferenceTypeSpecification(slot);
         if (!slot.Handle.IsNil)
             return slot.Handle;
@@ -395,7 +546,7 @@ public abstract class IlEmitter
 
     protected (MethodDefinitionHandle Method, ParameterHandle ReturnParameter, ParameterHandle[] Parameters) DefineMethod(
         string name, InstructionEncoder il, int maxStack, IReadOnlyList<SlotType> locals,
-        MethodAttributes attributes, IReadOnlyList<ParameterSlot> parameters, SlotType? result)
+        MethodAttributes attributes, IReadOnlyList<ParameterSlot> parameters, SlotType? result, int genericParamCount = 0)
     {
         StandaloneSignatureHandle localSignature = default;
         if (locals.Count != 0)
@@ -409,16 +560,16 @@ public abstract class IlEmitter
         }
 
         var bodyOffset = bodyEncoder.AddMethodBody(il, maxStack: maxStack, localVariablesSignature: localSignature);
-        return AddMethod(name, attributes, parameters, result, bodyOffset);
+        return AddMethod(name, attributes, parameters, result, bodyOffset, genericParamCount);
     }
 
     protected (MethodDefinitionHandle Method, ParameterHandle ReturnParameter, ParameterHandle[] Parameters) DefineInterfaceMethod(
-        string name, IReadOnlyList<ParameterSlot> parameters, SlotType? result) =>
+        string name, IReadOnlyList<ParameterSlot> parameters, SlotType? result, int genericParamCount = 0) =>
         AddMethod(name, MethodAttributes.Public | MethodAttributes.Abstract | MethodAttributes.Virtual |
-            MethodAttributes.NewSlot | MethodAttributes.HideBySig, parameters, result, bodyOffset: -1);
+            MethodAttributes.NewSlot | MethodAttributes.HideBySig, parameters, result, bodyOffset: -1, genericParamCount);
 
     private (MethodDefinitionHandle Method, ParameterHandle ReturnParameter, ParameterHandle[] Parameters) AddMethod(
-        string name, MethodAttributes attributes, IReadOnlyList<ParameterSlot> parameters, SlotType? result, int bodyOffset)
+        string name, MethodAttributes attributes, IReadOnlyList<ParameterSlot> parameters, SlotType? result, int bodyOffset, int genericParamCount)
     {
         var firstParameter = MetadataTokens.ParameterHandle(metadata.GetRowCount(TableIndex.Param) + 1);
         var returnParameter = metadata.AddParameter(ParameterAttributes.None, default, 0);
@@ -428,18 +579,41 @@ public abstract class IlEmitter
 
         var instance = (attributes & MethodAttributes.Static) == 0;
         var methodHandle = metadata.AddMethodDefinition(attributes, MethodImplAttributes.IL, metadata.GetOrAddString(name),
-            DefinedMethodSignature(parameters, result, instance), bodyOffset, firstParameter);
+            DefinedMethodSignature(parameters, result, instance, genericParamCount), bodyOffset, firstParameter);
         return (methodHandle, returnParameter, paramHandles);
     }
 
     private void EncodeSlot(SignatureTypeEncoder encoder, SlotType type)
     {
+        if (type.IsByRef)
+        {
+            var sig = encoder.Builder;
+            sig.WriteByte((byte)SignatureTypeCode.ByReference);
+            type = type with { IsByRef = false };
+        }
         for (var i = 0; i < type.ArrayDepth; i++)
             encoder = encoder.SZArray();
+        if (type.TypeParameterIndex is { } tpIdx)
+        {
+            encoder.GenericTypeParameter(tpIdx);
+            return;
+        }
+        if (type.MethodParameterIndex is { } mpIdx)
+        {
+            encoder.GenericMethodTypeParameter(mpIdx);
+            return;
+        }
         if (type.IsNullableValueType)
         {
             var args = encoder.GenericInstantiation(ReferenceNullableDefinition(), 1, isValueType: true);
-            EncodeLeaf(args.AddArgument(), type);
+            EncodeSlot(args.AddArgument(), type with { ArrayDepth = 0, IsNullableValueType = false, IsByRef = false });
+            return;
+        }
+        if (type.GenericArguments is { Length: > 0 } genericArgs)
+        {
+            var args = encoder.GenericInstantiation(type.Handle, genericArgs.Length, type.IsValueType);
+            foreach (var arg in genericArgs)
+                EncodeSlot(args.AddArgument(), arg);
             return;
         }
         EncodeLeaf(encoder, type);
@@ -455,17 +629,35 @@ public abstract class IlEmitter
 
     private void EncodeClrType(SignatureTypeEncoder encoder, Type type)
     {
+        if (type.IsByRef && type.GetElementType() is { } byRefInner)
+        {
+            encoder.Builder.WriteByte((byte)SignatureTypeCode.ByReference);
+            EncodeClrType(encoder, byRefInner);
+            return;
+        }
+
         while (type.IsArray && type.GetElementType() is { } element)
         {
             encoder = encoder.SZArray();
             type = element;
         }
 
-        if (NullableMetadata.IsNullableValueType(type))
+        if (type.IsGenericParameter)
         {
-            var inner = type.GetGenericArguments()[0];
-            var args = encoder.GenericInstantiation(ReferenceNullableDefinition(), 1, isValueType: true);
-            EncodeClrType(args.AddArgument(), inner);
+            if (type.IsGenericMethodParameter)
+                encoder.GenericMethodTypeParameter(type.GenericParameterPosition);
+            else
+                encoder.GenericTypeParameter(type.GenericParameterPosition);
+            return;
+        }
+
+        if (type.IsGenericType)
+        {
+            var def = type.IsGenericTypeDefinition ? type : type.GetGenericTypeDefinition();
+            var args = type.GetGenericArguments();
+            var inst = encoder.GenericInstantiation(ReferenceType(def), args.Length, def.IsValueType);
+            foreach (var arg in args)
+                EncodeClrType(inst.AddArgument(), arg);
             return;
         }
 
@@ -501,6 +693,8 @@ public abstract class IlEmitter
             "System.Double" => PrimitiveTypeCode.Double,
             "System.String" => PrimitiveTypeCode.String,
             "System.Object" => PrimitiveTypeCode.Object,
+            "System.IntPtr" => PrimitiveTypeCode.IntPtr,
+            "System.UIntPtr" => PrimitiveTypeCode.UIntPtr,
             _ => null,
         };
     }
@@ -520,25 +714,69 @@ public abstract class IlEmitter
         return nullableTypeDefRef;
     }
 
-    protected void FinalizeNullableAttributes()
+    private void FinalizeGenericParameters()
     {
-        if (pendingNullableAttributes.Count == 0 && pendingNullableContextAttributes.Count == 0)
+        if (pendingGenericParams.Count == 0)
             return;
 
-        if (!nullableAttributesEmitted)
+        // ECMA-335 requires GenericParam sorted by (Owner coded index, Number).
+        pendingGenericParams.Sort(static (a, b) =>
+        {
+            var cmp = CodedIndex.TypeOrMethodDef(a.Owner).CompareTo(CodedIndex.TypeOrMethodDef(b.Owner));
+            return cmp != 0 ? cmp : a.Index.CompareTo(b.Index);
+        });
+
+        var constraints = new List<(GenericParameterHandle Param, EntityHandle Constraint)>();
+        foreach (var (owner, index, name, attributes, list) in pendingGenericParams)
+        {
+            var paramHandle = metadata.AddGenericParameter(owner, attributes, metadata.GetOrAddString(name), index);
+            foreach (var constraint in list)
+                constraints.Add((paramHandle, GetSlotToken(constraint)));
+        }
+
+        foreach (var (paramHandle, constraintHandle) in constraints)
+            metadata.AddGenericParameterConstraint(paramHandle, constraintHandle);
+    }
+
+    protected void FinalizeCustomAttributes()
+    {
+        var hasNullable = pendingNullableAttributes.Count > 0 || pendingNullableContextAttributes.Count > 0;
+        var hasByRefLike = pendingIsByRefLike.Count > 0;
+        var hasReadOnly = pendingIsReadOnly.Count > 0;
+        var hasConst = pendingConstAttributes.Count > 0;
+        if (!hasNullable && !hasByRefLike && !hasReadOnly && !hasConst)
+            return;
+
+        if (hasNullable && !nullableAttributesEmitted)
         {
             EmitNullableAttributeDefinitions();
             nullableAttributesEmitted = true;
         }
+        if (hasByRefLike && !isByRefLikeEmitted)
+        {
+            isByRefLikeCtor = EmitMarkerAttribute("System.Runtime.CompilerServices", "IsByRefLikeAttribute");
+            isByRefLikeEmitted = true;
+        }
+        if (hasReadOnly && !isReadOnlyEmitted)
+        {
+            isReadOnlyCtor = EmitMarkerAttribute("System.Runtime.CompilerServices", "IsReadOnlyAttribute");
+            isReadOnlyEmitted = true;
+        }
+        if (hasConst && !constAttrEmitted)
+        {
+            constAttrCtor = EmitMarkerAttribute("Kern.Runtime.CompilerServices", "ConstAttribute", isPublic: true);
+            constAttrEmitted = true;
+        }
 
-        // ECMA-335 requires CustomAttribute rows to be sorted by Parent coded index.
-        var entries = new List<(int SortKey, EntityHandle Parent, MethodDefinitionHandle Ctor, byte[] Blob)>(
-            pendingNullableAttributes.Count + pendingNullableContextAttributes.Count);
+        var emptyBlob = metadata.GetOrAddBlob(new byte[] { 1, 0, 0, 0 });
+        var entries = new List<(int SortKey, EntityHandle Parent, MethodDefinitionHandle Ctor, BlobHandle Blob)>(
+            pendingNullableAttributes.Count + pendingNullableContextAttributes.Count +
+            pendingIsByRefLike.Count + pendingIsReadOnly.Count + pendingConstAttributes.Count);
 
         foreach (var (parent, flags) in pendingNullableAttributes)
         {
             var blob = new BlobBuilder();
-            blob.WriteUInt16(1); // prolog
+            blob.WriteUInt16(1);
             MethodDefinitionHandle ctor;
             if (flags.Length == 1)
             {
@@ -552,22 +790,54 @@ public abstract class IlEmitter
                     blob.WriteByte(flag);
                 ctor = nullableByteArrayCtor;
             }
-            blob.WriteUInt16(0); // NumNamed
-            entries.Add((CodedIndex.HasCustomAttribute(parent), parent, ctor, blob.ToArray()));
+            blob.WriteUInt16(0);
+            entries.Add((CodedIndex.HasCustomAttribute(parent), parent, ctor, metadata.GetOrAddBlob(blob)));
         }
 
         foreach (var (parent, flag) in pendingNullableContextAttributes)
         {
             var blob = new BlobBuilder();
-            blob.WriteUInt16(1); // prolog
+            blob.WriteUInt16(1);
             blob.WriteByte(flag);
-            blob.WriteUInt16(0); // NumNamed
-            entries.Add((CodedIndex.HasCustomAttribute(parent), parent, nullableContextByteCtor, blob.ToArray()));
+            blob.WriteUInt16(0);
+            entries.Add((CodedIndex.HasCustomAttribute(parent), parent, nullableContextByteCtor, metadata.GetOrAddBlob(blob)));
         }
 
+        foreach (var target in pendingIsByRefLike)
+            entries.Add((CodedIndex.HasCustomAttribute(target), target, isByRefLikeCtor, emptyBlob));
+        foreach (var target in pendingIsReadOnly)
+            entries.Add((CodedIndex.HasCustomAttribute(target), target, isReadOnlyCtor, emptyBlob));
+        foreach (var target in pendingConstAttributes)
+            entries.Add((CodedIndex.HasCustomAttribute(target), target, constAttrCtor, emptyBlob));
+
         entries.Sort(static (a, b) => a.SortKey.CompareTo(b.SortKey));
-        foreach (var (_, parent, ctor, bytes) in entries)
-            metadata.AddCustomAttribute(parent, ctor, metadata.GetOrAddBlob(bytes));
+        foreach (var (_, parent, ctor, blob) in entries)
+            metadata.AddCustomAttribute(parent, ctor, blob);
+    }
+
+    private MethodDefinitionHandle EmitMarkerAttribute(string @namespace, string name, bool isPublic = false)
+    {
+        var attributeBase = ReferenceType(typeof(Attribute));
+        var attributeCtorSig = new BlobBuilder();
+        new BlobEncoder(attributeCtorSig).MethodSignature(isInstanceMethod: true)
+            .Parameters(0, out var r0, out _);
+        r0.Void();
+        var attributeCtor = metadata.AddMemberReference(attributeBase, metadata.GetOrAddString(".ctor"),
+            metadata.GetOrAddBlob(attributeCtorSig));
+
+        var firstField = MetadataTokens.FieldDefinitionHandle(metadata.GetRowCount(TableIndex.Field) + 1);
+        var firstMethod = MetadataTokens.MethodDefinitionHandle(metadata.GetRowCount(TableIndex.MethodDef) + 1);
+        var attrs = (isPublic ? TypeAttributes.Public : TypeAttributes.NotPublic) | TypeAttributes.Sealed | TypeAttributes.BeforeFieldInit;
+        metadata.AddTypeDefinition(attrs, metadata.GetOrAddString(@namespace), metadata.GetOrAddString(name),
+            attributeBase, firstField, firstMethod);
+
+        var il = new InstructionEncoder(new BlobBuilder(), new ControlFlowBuilder());
+        il.LoadArgument(0);
+        il.Call(attributeCtor);
+        il.OpCode(ILOpCode.Ret);
+        return DefineMethod(".ctor", il, 1, [],
+            MethodAttributes.Public | MethodAttributes.HideBySig | MethodAttributes.SpecialName | MethodAttributes.RTSpecialName,
+            [], null).Method;
     }
 
     private void EmitNullableAttributeDefinitions()
@@ -646,7 +916,8 @@ public abstract class IlEmitter
 
     protected BlobBuilder BuildAssembly(MethodDefinitionHandle entryPoint)
     {
-        FinalizeNullableAttributes();
+        FinalizeGenericParameters();
+        FinalizeCustomAttributes();
         var image = new BlobBuilder();
         var header = entryPoint.IsNil ? PEHeaderBuilder.CreateLibraryHeader() : PEHeaderBuilder.CreateExecutableHeader();
         new ManagedPEBuilder(header, new MetadataRootBuilder(metadata), bodies,
@@ -662,13 +933,13 @@ public abstract class IlEmitter
         return constructorSignature;
     }
 
-    private BlobHandle DefinedMethodSignature(IReadOnlyList<ParameterSlot> parameters, SlotType? result, bool instance)
+    private BlobHandle DefinedMethodSignature(IReadOnlyList<ParameterSlot> parameters, SlotType? result, bool instance, int genericParamCount = 0)
     {
-        if (parameters.Count == 0 && result is null)
+        if (parameters.Count == 0 && result is null && genericParamCount == 0)
             return instance ? ParameterlessConstructorSignature() : voidSignature;
 
         var signature = new BlobBuilder();
-        new BlobEncoder(signature).MethodSignature(isInstanceMethod: instance)
+        new BlobEncoder(signature).MethodSignature(isInstanceMethod: instance, genericParameterCount: genericParamCount)
             .Parameters(parameters.Count, out var returnType, out var encoder);
         if (result is { } type)
             EncodeSlot(returnType.Type(), type);

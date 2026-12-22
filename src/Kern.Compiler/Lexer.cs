@@ -23,6 +23,7 @@ public enum TokenKind
     Semicolon,
     Dot,
     Question,
+    Arrow,
     Operator,
     Comment,
     BadToken,

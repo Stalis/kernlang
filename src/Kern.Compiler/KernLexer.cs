@@ -30,7 +30,7 @@ public class KernLexer(StringReader reader) : Lexer(reader)
         var kind = text is "comptime" or "fn" or "if" or "return" or "struct" or "class" or "const" or "self" or "var"
             or "init" or "new" or "base" or "public" or "protected" or "true" or "false"
             or "else" or "while" or "break" or "continue" or "defer" or "enum" or "interface"
-            or "virtual" or "override" or "null" or "as" or "module" or "import"
+            or "virtual" or "override" or "null" or "as" or "module" or "import" or "where" or "ref"
             ? TokenKind.Keyword
             : TokenKind.Identifier;
         return (kind, text);
@@ -128,6 +128,12 @@ public class KernLexer(StringReader reader) : Lexer(reader)
             '+' or '-' or '*' or '/' or '%' or '=' or '!' or '<' or '>' or '&' or '|' or '^' or '~' => TokenKind.Operator,
             _ => TokenKind.BadToken,
         };
+
+        if (first == '-' && PeekChar() == '>')
+        {
+            ReadChar();
+            return (TokenKind.Arrow, "->");
+        }
 
         if (PeekChar() is char second &&
             ((second == '=' && first is ('=' or '!' or '<' or '>')) ||
