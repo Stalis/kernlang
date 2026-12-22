@@ -1,0 +1,33 @@
+fn doubleValue(x: i32): i32 { return x * 2 }
+
+class Multiplier {
+    public factor: i32
+    init(factor: i32) { self.factor = factor }
+    public fn scale(x: i32): i32 { return self.factor * x }
+}
+
+fn apply(op: (i32) -> i32, value: i32): i32 {
+    return op(value)
+}
+
+fn notify() {
+    print("notified")
+}
+
+fn runAction(act: () -> void) {
+    act()
+}
+
+fn main() {
+    var f: (i32) -> i32 = doubleValue
+    print(f(21))
+    print(apply(doubleValue, 5))
+
+    var m = new Multiplier(3)
+    var g: System.Func<Int32, Int32> = m.scale
+    print(g(14))
+    print(apply(m.scale, 4))
+
+    var a: () -> void = notify
+    runAction(a)
+}

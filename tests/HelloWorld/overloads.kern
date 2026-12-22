@@ -1,0 +1,29 @@
+fn describe(x: i32): string { return "i32" }
+fn describe(x: string): string { return "string" }
+fn describe(x: i64): string { return "i64" }
+
+class Printer {
+    public fn show(): string { return "instance" }
+    public fn tag(x: i32): string { return "int" }
+    public fn tag(x: string): string { return "str" }
+}
+
+fn (self: Printer) show(): string { return "extension" }
+fn (self: string) shout(): string { return self.ToUpperInvariant() }
+fn (self: string) repeatTwice(): string { return System.String.Concat(self, self) }
+
+fn main() {
+    var a: i32 = 1
+    var b: i64 = 2
+    print(describe(a))
+    print(describe(b))
+    print(describe("hi"))
+
+    var p = new Printer()
+    print(p.show())
+    print(p.tag(a))
+    print(p.tag("x"))
+
+    print("kern".shout())
+    print("ab".repeatTwice())
+}

@@ -70,6 +70,21 @@
     <TestCase Include="numbers">
       <Expected>-128;255;-32768;65535;42;4294967295;-9223372036854775808;18446744073709551615;1.5;2.25;42;42;5;True;True;5;True</Expected>
     </TestCase>
+    <TestCase Include="generics">
+      <Expected>3;42;42;42;kern;7;ok;77;9;hi;ref;11;55</Expected>
+    </TestCase>
+    <TestCase Include="overloads">
+      <Expected>i32;i64;string;instance;int;str;KERN;abab</Expected>
+    </TestCase>
+    <TestCase Include="delegates">
+      <Expected>42;10;42;12;notified</Expected>
+    </TestCase>
+    <TestCase Include="refs">
+      <Expected>20;10;99;42;77;1;2</Expected>
+    </TestCase>
+    <TestCase Include="constness">
+      <Expected>42;5;42</Expected>
+    </TestCase>
     <RejectCase Include="invalid">
       <Source>this is not valid Kern source @?!</Source>
       <Expected>1:1: Expected 'fn', found 'this'.</Expected>
@@ -442,6 +457,46 @@
       <Source>fn main() { var x: System.Collections.Generic.List = null }</Source>
       <Expected>1:20: Unknown or unsupported type 'System.Collections.Generic.List'.</Expected>
     </RejectCase>
+    <RejectCase Include="generic-class-constraint">
+      <Source>class R&lt;T&gt; where T: class {} fn main() { var r = new R&lt;i32&gt;() }</Source>
+      <Expected>1:56: Type argument 'Int32' does not satisfy 'class' constraint for type parameter 'T'.</Expected>
+    </RejectCase>
+    <RejectCase Include="generic-struct-constraint">
+      <Source>class V&lt;T&gt; where T: struct {} fn main() { var v = new V&lt;string&gt;() }</Source>
+      <Expected>1:57: Type argument 'String' does not satisfy 'struct' constraint for type parameter 'T'.</Expected>
+    </RejectCase>
+    <RejectCase Include="delegate-signature-mismatch">
+      <Source>fn f(x: string): i32 { return 1 } fn main() { var d: (i32) -&gt; i32 = f }</Source>
+      <Expected>1:69: Method 'f' signature does not match delegate 'System.Func&lt;Int32, Int32&gt;'.</Expected>
+    </RejectCase>
+    <RejectCase Include="return-ref-local">
+      <Source>fn bad(): ref i32 { var x: i32 = 1 return ref x } fn main() {}</Source>
+      <Expected>1:43: Cannot return a reference to local variable or local state.</Expected>
+    </RejectCase>
+    <RejectCase Include="ref-struct-in-class">
+      <Source>ref struct S {} class C { s: S } fn main() {}</Source>
+      <Expected>1:30: Ref or byref-like type 'S' is not allowed in this position.</Expected>
+    </RejectCase>
+    <RejectCase Include="box-ref-struct">
+      <Source>ref struct S {} fn main() { var s = new S() var o = s as object }</Source>
+      <Expected>1:55: Byref-like type 'S' cannot be boxed.</Expected>
+    </RejectCase>
+    <RejectCase Include="const-nested-write">
+      <Source>class Child { public v: i32 } class Parent { public c: Child const fn bad() { self.c.v = 1 } } fn main() {}</Source>
+      <Expected>1:86: Cannot mutate field 'self' through const access path 'const Child'.</Expected>
+    </RejectCase>
+    <RejectCase Include="const-alias-write">
+      <Source>class Child { public v: i32 } class Parent { public c: Child const fn bad() { var a = self.c a.v = 1 } } fn main() {}</Source>
+      <Expected>1:96: Cannot mutate field 'a' through const access path 'const Child'.</Expected>
+    </RejectCase>
+    <RejectCase Include="const-nonconst-call">
+      <Source>class Child { public fn m() {} } class Parent { public c: Child const fn bad() { self.c.m() } } fn main() {}</Source>
+      <Expected>1:89: Cannot call non-const method 'Child.m' on const receiver 'const Child'.</Expected>
+    </RejectCase>
+    <RejectCase Include="const-override-weaken">
+      <Source>class A { public virtual const fn f() {} } class B: A { public override fn f() {} } fn main() {}</Source>
+      <Expected>1:76: Override 'B.f' cannot weaken const contract of 'A.f'.</Expected>
+    </RejectCase>
   </ItemGroup>
   <Target Name="Test">
     <Exec Command="dotnet build &quot;$(Compiler)&quot; --output &quot;$(Scratch)/compiler&quot;" />
@@ -492,8 +547,8 @@
       <Output TaskParameter="ExitCode" PropertyName="RefExit" />
       <Output TaskParameter="ConsoleOutput" PropertyName="RefError" />
     </Exec>
-    <Error Condition="'$(RefExit)' != '1' Or !$(RefError.Contains('byref'))"
-           Text="Unsupported ref signature did not produce diagnostic: $(RefExit) $(RefError)" />
+    <Error Condition="'$(RefExit)' != '1' Or !$(RefError.Contains('No supported'))"
+           Text="Calling ref parameter without ref did not produce diagnostic: $(RefExit) $(RefError)" />
     <WriteLinesToFile File="$(Interop)/generic-call.kern" Lines="fn main() { Foreign.Arithmetic.Identity(1) }" Overwrite="true" />
     <Exec Command="$(Compile) &quot;$(Interop)/generic-call.kern&quot; --output &quot;$(Interop)/rejected&quot; --reference &quot;$(ForeignAssembly)&quot;"
           IgnoreExitCode="true" IgnoreStandardErrorWarningFormat="true" ConsoleToMSBuild="true">
@@ -516,7 +571,7 @@
       <Output TaskParameter="ExitCode" PropertyName="SpanExit" />
       <Output TaskParameter="ConsoleOutput" PropertyName="SpanError" />
     </Exec>
-    <Error Condition="'$(SpanExit)' != '1' Or (!$(SpanError.Contains('byref-like')) And !$(SpanError.Contains('generic')))"
+    <Error Condition="'$(SpanExit)' != '1' Or (!$(SpanError.Contains('byref-like')) And !$(SpanError.Contains('No supported')))"
            Text="Unsupported Span signature did not produce diagnostic: $(SpanExit) $(SpanError)" />
     <Exec Command="$(Compile) &quot;$(AssemblyCases)/Exports.kern&quot; --output &quot;$(Interop)/rejected&quot; --reference &quot;$(ForeignAssembly)&quot;"
           IgnoreExitCode="true" IgnoreStandardErrorWarningFormat="true" ConsoleToMSBuild="true">

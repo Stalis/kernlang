@@ -1,0 +1,54 @@
+fn swap(a: ref i32, b: ref i32) {
+    var tmp: i32 = a
+    a = b
+    b = tmp
+}
+
+fn firstElement(items: i32[]): ref i32 {
+    return ref items[0]
+}
+
+class Holder {
+    public count: i32
+    init(count: i32) { self.count = count }
+}
+
+fn countRef(h: Holder): ref i32 {
+    return ref h.count
+}
+
+ref struct Cursor {
+    public pos: i32
+    init(pos: i32) { self.pos = pos }
+    public fn next(): i32 {
+        self.pos = self.pos + 1
+        return self.pos
+    }
+}
+
+fn main() {
+    var x: i32 = 10
+    var y: i32 = 20
+    swap(ref x, ref y)
+    print(x)
+    print(y)
+
+    var r: ref i32 = ref x
+    r = 99
+    print(x)
+
+    var arr = new i32[2]
+    arr[0] = 5
+    var elemRef: ref i32 = firstElement(arr)
+    elemRef = 42
+    print(arr[0])
+
+    var h = new Holder(1)
+    var hRef: ref i32 = countRef(h)
+    hRef = 77
+    print(h.count)
+
+    var c = new Cursor(0)
+    print(c.next())
+    print(c.next())
+}

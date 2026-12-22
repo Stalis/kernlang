@@ -1,3 +1,5 @@
+using System;
+using System.Linq;
 using System.Reflection;
 
 var box = new Box { state = State.Ready };
@@ -48,6 +50,29 @@ if (GetNullableFlag(nonNullMethod.ReturnParameter) != 1 ||
     GetNullableFlag(maybeMethod.ReturnParameter) != 2 ||
     GetNullableFlag(maybeMethod.GetParameters()[0]) != 2)
     return 6;
+
+// #4: C# consumes generic Box<Int32> from Kern DLL
+var gbox = new GenericBox<int>(42);
+if (gbox.get() != 42 || gbox.value != 42)
+    return 7;
+
+// #6: Delegates created in Kern called from C#, and vice versa
+Func<int, int> fromKern = Kern.Exports.makeIncrementer();
+if (fromKern(41) != 42)
+    return 8;
+if (Kern.Exports.callDelegate(x => x * 2, 21) != 42)
+    return 9;
+
+// #7: Kern calls CLR method with ref parameter
+if (Kern.Exports.takeRefRoundtrip(41) != 42)
+    return 10;
+
+// #8: Verify ConstAttribute and IsReadOnlyAttribute emitted on struct const fn
+var readMethod = typeof(ReadOnlyCounter).GetMethod("read")!;
+var attrs = readMethod.GetCustomAttributes(false).Select(a => a.GetType().FullName).ToArray();
+if (!attrs.Contains("Kern.Runtime.CompilerServices.ConstAttribute") ||
+    !attrs.Contains("System.Runtime.CompilerServices.IsReadOnlyAttribute"))
+    return 11;
 
 System.Console.WriteLine("C# → Kern → C# passed.");
 return 0;

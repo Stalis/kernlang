@@ -56,3 +56,25 @@ class KernWidget: Foreign.WidgetBase {
     public override fn Label(): string { return "kern-widget" }
     public override fn Compute(value: i32): i32 { return self.Seed + value + 10 }
 }
+
+class GenericBox<T> {
+    public value: T
+    init(value: T) { self.value = value }
+    public fn get(): T { return self.value }
+}
+
+fn addOne(x: i32): i32 { return x + 1 }
+fn makeIncrementer(): (i32) -> i32 { return addOne }
+fn callDelegate(f: (i32) -> i32, x: i32): i32 { return f(x) }
+
+fn takeRefRoundtrip(x: i32): i32 {
+    var v: i32 = x
+    Foreign.Arithmetic.TakeRef(ref v)
+    return v
+}
+
+struct ReadOnlyCounter {
+    public count: i32
+    init(count: i32) { self.count = count }
+    public const fn read(): i32 { return self.count }
+}
