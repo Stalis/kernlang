@@ -2,6 +2,8 @@
 
 This documentation describes the Kern language and compiler implementation introduced through commit `f9f3ef2`. The compiler and SDK projects currently declare package version `0.2.0` and target `net8.0`. The language and CLR integration work is described as v0.2 in the [design plan](plans/2026-12-22-kern-v0.2-language-and-clr-design.md). Package versions are independent of that design label.
 
+The [language direction](language-direction.md) records proposed longer-term principles and open decisions; it does not describe implemented semantics.
+
 ## Guides
 
 - [Getting Started](guide/getting-started.md)
