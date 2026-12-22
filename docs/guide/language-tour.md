@@ -1,6 +1,6 @@
 # Language Tour
 
-These examples use the syntax implemented in the current development tree. For a complete, runnable program, see [phase2.kern](../../examples/phase2.kern).
+These examples use the syntax implemented in the current development tree. For a complete, runnable program, see [29_phase2.kern](../../examples/29_phase2.kern).
 
 ## Variables and functions
 
@@ -112,7 +112,7 @@ fn main() {
 }
 ```
 
-Interfaces support `out` and `in` type parameters when their uses satisfy the variance rules. See [generics.kern](../../examples/generics.kern) for generic classes, structs, and `class`, `struct`, and `new` constraints.
+Interfaces support `out` and `in` type parameters when their uses satisfy the variance rules. See [21_generics.kern](../../examples/21_generics.kern) for generic classes, structs, and `class`, `struct`, and `new` constraints.
 
 ## Nullable values and references
 
@@ -141,4 +141,4 @@ fn main() {
 }
 ```
 
-Reference lifetimes and const access are checked by the binder. See [refs.kern](../../examples/refs.kern) and [constness.kern](../../examples/constness.kern) for additional examples.
+Reference lifetimes and const access are checked by the binder. See [25_refs.kern](../../examples/25_refs.kern) and [26_constness.kern](../../examples/26_constness.kern) for additional examples.

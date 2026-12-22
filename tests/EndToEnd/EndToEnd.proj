@@ -5,97 +5,97 @@
     <ExamplesDir Condition="'$(ExamplesDir)' == ''">$(MSBuildThisFileDirectory)../../examples/</ExamplesDir>
   </PropertyGroup>
   <ItemGroup>
-    <TestCase Include="phase3-closures">
+    <TestCase Include="23_phase3_closures">
       <Expected>1;1;1;42</Expected>
     </TestCase>
-    <TestCase Include="phase3-loop-captures">
+    <TestCase Include="24_phase3_loop_captures">
       <Expected>0;1;2</Expected>
     </TestCase>
-    <TestCase Include="phase3">
+    <TestCase Include="30_phase3">
       <Expected>42;1;43;10;cleanup;7;8</Expected>
     </TestCase>
-    <TestCase Include="phase2">
+    <TestCase Include="29_phase2">
       <Expected>2;1;12;94;3;42;receiver;index;7;7;15;21.00;3;6;18446744073709551615;2;yes;pattern;3;3;18446744073709551615;44</Expected>
     </TestCase>
-    <TestCase Include="hello">
+    <TestCase Include="00_hello">
       <Expected>Hello, World!</Expected>
     </TestCase>
-    <TestCase Include="changed">
+    <TestCase Include="01_changed">
       <Expected>Different &quot;output&quot;;!;2147483648;25</Expected>
     </TestCase>
-    <TestCase Include="variables">
+    <TestCase Include="02_variables">
       <Expected>14;1;12;-2;-9223372036854775808;from local;!;5;55</Expected>
     </TestCase>
-    <TestCase Include="interop">
+    <TestCase Include="27_interop">
       <Expected>Hello, CLR!;42;42;-2147483648;True;2147483648</Expected>
     </TestCase>
-    <TestCase Include="instances">
+    <TestCase Include="13_instances">
       <Expected>LANG;True;2A;42;True;shadow</Expected>
     </TestCase>
-    <TestCase Include="chains">
+    <TestCase Include="14_chains">
       <Expected>KERN;2a;False;7;3;left-right</Expected>
     </TestCase>
-    <TestCase Include="classes">
+    <TestCase Include="09_classes">
       <Expected>before;ctor;Empty;Greeter;ctor;Empty;Empty;user Program</Expected>
     </TestCase>
-    <TestCase Include="fields">
+    <TestCase Include="10_fields">
       <Expected>22;63;22;KERN;changed;kern;0</Expected>
     </TestCase>
-    <TestCase Include="protected">
+    <TestCase Include="18_protected">
       <Expected>base;child;grandchild;43;41;88</Expected>
     </TestCase>
-    <TestCase Include="constructors">
+    <TestCase Include="11_constructors">
       <Expected>base;kern:6!;7</Expected>
     </TestCase>
-    <TestCase Include="methods">
+    <TestCase Include="12_methods">
       <Expected>42;42;48;7;3</Expected>
     </TestCase>
-    <TestCase Include="functions">
+    <TestCase Include="06_functions">
       <Expected>left;right;43;discarded;2A;42;42</Expected>
     </TestCase>
-    <TestCase Include="operators">
+    <TestCase Include="04_operators">
       <Expected>True;False;True;True;True;True;False;True;True;left;False;True;and;True;or;True;False;False;True;True</Expected>
     </TestCase>
-    <TestCase Include="control-flow">
+    <TestCase Include="05_control_flow">
       <Expected>120;1;negative;zero;positive;12;22;4;7;8;9</Expected>
     </TestCase>
-    <TestCase Include="defer">
+    <TestCase Include="20_defer">
       <Expected>inner;changed;returned;10;tick;1;2;4;done</Expected>
     </TestCase>
-    <TestCase Include="value-types">
+    <TestCase Include="15_value_types">
       <Expected>3;11;11;12;11;23;3;0;32;32;32;51;True;True;True</Expected>
     </TestCase>
-    <TestCase Include="arrays">
+    <TestCase Include="08_arrays">
       <Expected>0;3;0;index;value;42;7;7;9;Kern;True;True;13;True;6;3;7</Expected>
     </TestCase>
-    <TestCase Include="interfaces">
+    <TestCase Include="16_interfaces">
       <Expected>2;3;12;7;10;5;7;5;5;40</Expected>
     </TestCase>
-    <TestCase Include="virtual-methods">
+    <TestCase Include="17_virtual_methods">
       <Expected>31;32;90;43;24;65;26;27</Expected>
     </TestCase>
-    <TestCase Include="clr-properties">
+    <TestCase Include="28_clr_properties">
       <Expected>6;K;r;n;True;True;42;2A;True;17</Expected>
     </TestCase>
-    <TestCase Include="nullability">
+    <TestCase Include="19_nullability">
       <Expected>True;False;empty;0;False;Kern;4;True;4;True;False;0;99;True;7;True;7;42;ok;123</Expected>
     </TestCase>
-    <TestCase Include="numbers">
+    <TestCase Include="03_numbers">
       <Expected>-128;255;-32768;65535;42;4294967295;-9223372036854775808;18446744073709551615;1.5;2.25;42;42;5;True;True;5;True</Expected>
     </TestCase>
-    <TestCase Include="generics">
+    <TestCase Include="21_generics">
       <Expected>3;42;42;42;kern;7;ok;77;9;hi;ref;11;55</Expected>
     </TestCase>
-    <TestCase Include="overloads">
+    <TestCase Include="07_overloads">
       <Expected>i32;i64;string;instance;int;str;KERN;abab</Expected>
     </TestCase>
-    <TestCase Include="delegates">
+    <TestCase Include="22_delegates">
       <Expected>42;10;42;12;notified</Expected>
     </TestCase>
-    <TestCase Include="refs">
+    <TestCase Include="25_refs">
       <Expected>20;10;99;42;77;1;2</Expected>
     </TestCase>
-    <TestCase Include="constness">
+    <TestCase Include="26_constness">
       <Expected>42;5;42</Expected>
     </TestCase>
     <RejectCase Include="invalid">

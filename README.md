@@ -63,6 +63,8 @@ See [Limitations and Quirks](docs/reference/limitations-and-quirks.md) for curre
 
 ## Repository Layout
 
+The files in [`examples/`](examples/) are numbered in a suggested learning order, from basic programs to advanced language and CLR features. Each is compiled and run separately by the end-to-end tests.
+
 ```text
 src/Kern.Compiler/    Kern compiler & CLI tool (`kern`, net8.0, System.CommandLine + MetadataLoadContext)
 src/Kern.Sdk/         MSBuild project SDK (`Kern.Sdk/0.2.0`, bundles compiler under `tools/`)

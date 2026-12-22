@@ -13,7 +13,7 @@ The repository has six test commands. The end-to-end suite includes the C# → K
 
 The Python scripts use `KERN_VERSION` when set and otherwise default to `0.2.0`. The examples include culture-sensitive numeric output. Run with `DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1` when the host's decimal formatting differs from the expected output.
 
-Each `.kern` file in [examples](../../examples/) is compiled and run by the end-to-end suite. When adding an example, add a `TestCase` with its expected output to [EndToEnd.proj](../../tests/EndToEnd/EndToEnd.proj); the suite rejects unregistered or missing examples. Each example is compiled separately.
+Each `.kern` file in [examples](../../examples/) is compiled and run by the end-to-end suite. Examples use the `XX_name.kern` naming format and are numbered in a suggested learning order. When adding an example, add a `TestCase` with its expected output to [EndToEnd.proj](../../tests/EndToEnd/EndToEnd.proj); the suite rejects unregistered or missing examples. Each example is compiled separately.
 
 ## Coverage
 
