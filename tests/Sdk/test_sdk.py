@@ -49,9 +49,13 @@ with tempfile.TemporaryDirectory(prefix="kern sdk ") as temporary:
     assert dotnet(str(assembly)).strip() == "43"
     dotnet("clean", str(project))
     assert not assembly.exists()
-    project.write_text('<Project Sdk="' + sdk + '"><PropertyGroup><OutputType>Library</OutputType></PropertyGroup></Project>')
+    project.write_text('<Project Sdk="' + sdk + '"><PropertyGroup><OutputType>Library</OutputType><Version>2.3.4-beta</Version></PropertyGroup></Project>')
     (root / "main.kern").unlink()
     dotnet("build", str(project))
     assert (root / "bin/Debug/net8.0/App.dll").exists()
     assert not (root / "bin/Debug/net8.0/App.runtimeconfig.json").exists()
+    ver_check = root / "VerCheck.csproj"
+    ver_check.write_text('<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net8.0</TargetFramework></PropertyGroup></Project>')
+    (root / "Program.cs").write_text('System.Console.WriteLine(System.Reflection.AssemblyName.GetAssemblyName(@"' + str(root / "bin/Debug/net8.0/App.dll") + '").Version);')
+    assert dotnet("run", "--project", str(ver_check)).strip().endswith("2.3.4.0")
 print("SDK checks passed.")

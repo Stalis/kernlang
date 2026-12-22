@@ -332,7 +332,49 @@ ExpectMultiBindingError([Parse("module A\nfn main() {}"), Parse("module B\nfn ma
     "2:4: Multiple entry points 'main' found in modules 'A' and 'B'.");
 ExpectMultiBindingError([Parse("module A\nimport Missing.Module\nfn main() {}")],
     "2:1: Unknown module or namespace 'Missing.Module'.");
+// LQ-Q13: aliased Kern imports must not leak unqualified types, functions, or extensions.
+var helperModule = Parse("module Helper.Math\nclass Hidden {}\nfn secret(): i32 { return 7 }\nfn (self: i32) plusOne(): i32 { return self + 1 }");
+var aliasedOk = KernBinder.BindUnits([helperModule, Parse("module Use\nimport Helper.Math as H\nfn main() { var x = H.secret() var h = new H.Hidden() }")], library: false);
+if (aliasedOk.Modules.Count != 2)
+    throw new InvalidOperationException("Expected aliased module import to bind cleanly.");
+ExpectMultiBindingError([helperModule, Parse("module Use\nimport Helper.Math as H\nfn main() { print(secret()) }")],
+    "3:19: Unknown function 'secret'.");
+ExpectMultiBindingError([helperModule, Parse("module Use\nimport Helper.Math as H\nfn main() { var h = new Hidden() }")],
+    "3:25: Unknown Kern class 'Hidden'.");
+ExpectMultiBindingError([helperModule, Parse("module Use\nimport Helper.Math as H\nfn main() { var x = 1 print(x.plusOne()) }")],
+    "3:29: No supported instance .NET overload for 'System.Int64.plusOne' matches the argument types.");
 Console.WriteLine("Module and import checks passed.");
+
+// Phase 0: assembly-level NullableContextAttribute check.
+{
+    var dynAsmName = new System.Reflection.AssemblyName("NullableContextAsmTest");
+    var asmBuilder = System.Reflection.Emit.AssemblyBuilder.DefineDynamicAssembly(dynAsmName, System.Reflection.Emit.AssemblyBuilderAccess.Run);
+    var targetMod = asmBuilder.DefineDynamicModule("TargetMod");
+    var attrType = targetMod.DefineType(
+        "System.Runtime.CompilerServices.NullableContextAttribute",
+        System.Reflection.TypeAttributes.Public | System.Reflection.TypeAttributes.Sealed, typeof(Attribute));
+    var attrCtorBuilder = attrType.DefineConstructor(System.Reflection.MethodAttributes.Public, System.Reflection.CallingConventions.Standard, [typeof(byte)]);
+    var attrIl = attrCtorBuilder.GetILGenerator();
+    attrIl.Emit(System.Reflection.Emit.OpCodes.Ldarg_0);
+    attrIl.Emit(System.Reflection.Emit.OpCodes.Call, typeof(Attribute).GetConstructor(System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance, Type.EmptyTypes)!);
+    attrIl.Emit(System.Reflection.Emit.OpCodes.Ret);
+    var createdAttrType = attrType.CreateType()!;
+    var createdCtor = createdAttrType.GetConstructor([typeof(byte)])!;
+    asmBuilder.SetCustomAttribute(new System.Reflection.Emit.CustomAttributeBuilder(createdCtor, [(byte)1]));
+    var targetType = targetMod.DefineType("Api", System.Reflection.TypeAttributes.Public | System.Reflection.TypeAttributes.Class);
+    var targetMethod = targetType.DefineMethod("Get", System.Reflection.MethodAttributes.Public | System.Reflection.MethodAttributes.Static, typeof(string), Type.EmptyTypes);
+    var mIl = targetMethod.GetILGenerator();
+    mIl.Emit(System.Reflection.Emit.OpCodes.Ldstr, "ok");
+    mIl.Emit(System.Reflection.Emit.OpCodes.Ret);
+    var api = targetType.CreateType()!;
+    var getMethod = api.GetMethod("Get")!;
+    var isNullable = (bool)typeof(KernBinder).Assembly
+        .GetType("Kern.Compiler.NullableMetadata", throwOnError: true)!
+        .GetMethod("IsReturnNullable", System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static)!
+        .Invoke(null, [getMethod])!;
+    Equal(false, isNullable);
+    Console.WriteLine("Assembly-level NullableContextAttribute check passed.");
+}
 
 // Issue #3: checked arithmetic overflow, unary negation overflow, explicit numeric & null checks.
 var overflowProgram = KernBinder.Bind(Parse("""

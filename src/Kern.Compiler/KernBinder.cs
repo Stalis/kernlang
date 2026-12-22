@@ -14,6 +14,7 @@ public sealed class KernBinder
     private readonly bool targetReferences;
     private readonly List<FileContext> fileContexts = [];
     private readonly Dictionary<string, List<Type>> clrTypeIndex = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, Dictionary<string, List<MethodInfo>>> clrExtensionMethods = new(StringComparer.Ordinal);
     private readonly Stack<Dictionary<string, BoundTypeParameter>> typeParamScopes = new();
 
     private KernBinder(IReadOnlyList<Assembly> references, bool targetReferences = false)
@@ -478,19 +479,19 @@ public sealed class KernBinder
                 continue;
             }
 
+            var clrBase = GetEffectiveClrBase(type);
+            if (clrBase is not null && FindOverridableClrMethod(clrBase, method) is { } clrMethod)
+            {
+                method.OverridesClrMethod = clrMethod;
+                continue;
+            }
+
             var anySameName = FindMethod(type.BaseClass, method.Name);
             if (anySameName is not null)
             {
                 if (anySameName.Dispatch == MethodDispatch.NonVirtual)
                     throw Error(method.Span, $"Method '{type.Name}.{method.Name}' has no virtual base method to override.");
                 throw Error(method.Span, $"Override '{type.Name}.{method.Name}' must keep the signature and visibility of '{anySameName.Owner!.Name}.{anySameName.Name}'.");
-            }
-
-            var clrBase = GetEffectiveClrBase(type);
-            if (clrBase is not null && FindOverridableClrMethod(clrBase, method) is { } clrMethod)
-            {
-                method.OverridesClrMethod = clrMethod;
-                continue;
             }
 
             throw Error(method.Span, $"Method '{type.Name}.{method.Name}' has no virtual base method to override.");
@@ -501,8 +502,22 @@ public sealed class KernBinder
         {
             foreach (var abstractMethod in CollectAbstractClrMethods(effectiveClrBase))
             {
-                var found = FindMethod(type, abstractMethod.Name);
-                if (found is null || found.OverridesClrMethod is null)
+                var sigKey = GetClrMethodSignatureKey(abstractMethod);
+                var overridden = false;
+                for (var current = type; current is not null && !overridden; current = current.BaseClass)
+                {
+                    if (!aggregateScopes[current].MethodGroups.TryGetValue(abstractMethod.Name, out var group))
+                        continue;
+                    foreach (var m in group)
+                    {
+                        if (m.OverridesClrMethod is { } ov && GetClrMethodSignatureKey(ov) == sigKey)
+                        {
+                            overridden = true;
+                            break;
+                        }
+                    }
+                }
+                if (!overridden)
                     throw Error(type.Span, $"Type '{type.Name}' does not override abstract method '{effectiveClrBase.FullName}.{abstractMethod.Name}'.");
             }
         }
@@ -556,7 +571,7 @@ public sealed class KernBinder
                 {
                     if (method.IsSpecialName && !method.IsAbstract)
                         continue;
-                    var key = method.Name + "/" + method.GetParameters().Length;
+                    var key = GetClrMethodSignatureKey(method);
                     if (method.IsAbstract)
                     {
                         if (seen.Add(key))
@@ -576,11 +591,37 @@ public sealed class KernBinder
         return result;
     }
 
-    private static bool SameClrSignature(BoundRoutine method, KernType[] paramTypes, KernType returnType)
+    private static string GetClrMethodSignatureKey(MethodInfo method)
+    {
+        var parameters = method.GetParameters();
+        if (parameters.Length == 0)
+            return method.Name + "()";
+        var parts = new string[parameters.Length];
+        for (var i = 0; i < parameters.Length; i++)
+            parts[i] = FormatClrTypeKey(parameters[i].ParameterType);
+        return method.Name + "(" + string.Join(",", parts) + ")";
+    }
+
+    private static string FormatClrTypeKey(Type type)
+    {
+        if (type.IsByRef && type.GetElementType() is { } byRefInner)
+            return FormatClrTypeKey(byRefInner) + "&";
+        if (type.IsArray && type.GetElementType() is { } elem)
+            return FormatClrTypeKey(elem) + "[" + new string(',', type.GetArrayRank() - 1) + "]";
+        if (type.IsGenericParameter)
+            return (type.IsGenericMethodParameter ? "!!" : "!") + type.GenericParameterPosition;
+        if (type.IsGenericType)
+        {
+            var def = type.IsGenericTypeDefinition ? type : type.GetGenericTypeDefinition();
+            var args = type.GetGenericArguments().Select(FormatClrTypeKey);
+            return (def.FullName ?? def.Name) + "<" + string.Join(",", args) + ">";
+        }
+        return type.FullName ?? type.Name;
+    }
+
+    private static bool SameClrParamTypes(BoundRoutine method, KernType[] paramTypes)
     {
         if (method.Parameters.Count != paramTypes.Length)
-            return false;
-        if (method.Result.NonNullable.WithoutConst != returnType.NonNullable.WithoutConst || method.Result.ArrayDepth != returnType.ArrayDepth)
             return false;
         for (var i = 0; i < paramTypes.Length; i++)
         {
@@ -589,6 +630,13 @@ public sealed class KernBinder
                 return false;
         }
         return true;
+    }
+
+    private static bool SameClrSignature(BoundRoutine method, KernType[] paramTypes, KernType returnType)
+    {
+        if (!SameClrParamTypes(method, paramTypes))
+            return false;
+        return method.Result.NonNullable.WithoutConst == returnType.NonNullable.WithoutConst && method.Result.ArrayDepth == returnType.ArrayDepth;
     }
 
     private void ValidateImplementations(BoundAggregate type)
@@ -643,10 +691,30 @@ public sealed class KernBinder
                     if (!TryImportClrMethodSignature(signature, type.Span.Start, out var paramTypes, out var returnType, out var reason))
                         throw Error(type.Span, $"Interface method '{iface.FullName}.{signature.Name}' has an unsupported signature: {reason}.");
 
-                    var method = FindMethod(type, signature.Name);
+                    BoundRoutine? method = null;
+                    BoundRoutine? paramMatch = null;
+                    for (var current = type; current is not null && method is null; current = current.BaseClass)
+                    {
+                        if (!aggregateScopes[current].MethodGroups.TryGetValue(signature.Name, out var group))
+                            continue;
+                        foreach (var candidate in group)
+                        {
+                            if (SameClrSignature(candidate, paramTypes, returnType))
+                            {
+                                method = candidate;
+                                break;
+                            }
+                            if (paramMatch is null && SameClrParamTypes(candidate, paramTypes))
+                                paramMatch = candidate;
+                        }
+                    }
                     if (method is null)
+                    {
+                        if (paramMatch is not null)
+                            throw Error(paramMatch.Span, $"Method '{paramMatch.Owner!.Name}.{paramMatch.Name}' must be public and match '{iface.FullName}.{signature.Name}'.");
                         throw Error(type.Span, $"Type '{type.Name}' does not implement '{iface.FullName}.{signature.Name}'.");
-                    if (method.Visibility != MemberVisibility.Public || !SameClrSignature(method, paramTypes, returnType))
+                    }
+                    if (method.Visibility != MemberVisibility.Public)
                         throw Error(method.Span, $"Method '{method.Owner!.Name}.{method.Name}' must be public and match '{iface.FullName}.{signature.Name}'.");
                     method.ImplementsClrInterfaceMethod = true;
                 }
@@ -1663,6 +1731,14 @@ public sealed class KernBinder
                 if (attr.AttributeType.FullName is "Kern.Runtime.CompilerServices.ConstAttribute" or "System.Runtime.CompilerServices.IsReadOnlyAttribute")
                     return true;
             }
+            if (method.DeclaringType is { } declaring)
+            {
+                foreach (var attr in declaring.CustomAttributes)
+                {
+                    if (attr.AttributeType.FullName == "System.Runtime.CompilerServices.IsReadOnlyAttribute")
+                        return true;
+                }
+            }
         }
         catch (FileNotFoundException) { }
         catch (FileLoadException) { }
@@ -1849,6 +1925,8 @@ public sealed class KernBinder
             var code = ClrPrintCode(argument.Type, call.Arguments[0].Token);
             if (code is PrimitiveTypeCode.SByte or PrimitiveTypeCode.Byte or PrimitiveTypeCode.Int16 or PrimitiveTypeCode.UInt16)
                 code = PrimitiveTypeCode.Int32;
+            else if (code is PrimitiveTypeCode.IntPtr or PrimitiveTypeCode.UIntPtr)
+                code = PrimitiveTypeCode.Object;
             if (!printMethods.TryGetValue(code, out var method))
             {
                 var console = FindClrType("System.Console", name.First)
@@ -2057,6 +2135,10 @@ public sealed class KernBinder
         if (TryBindExtensionCall(call, name, receiver, explicitTypeArgs, span, scope, depth, out var extCall))
             return extCall;
 
+        // 5. Check CLR extension methods from imported namespaces/assemblies.
+        if (TryBindClrExtensionCall(call, name, receiver, explicitTypeArgs, span, scope, depth, out var clrExtCall))
+            return clrExtCall;
+
         // If no extension matched, fall back to CLR call for a clear CLR diagnostic when applicable.
         if (receiver.Type.Aggregate is null && receiver.Type.Enum is null && receiver.Type.ArrayDepth == 0 && receiver.Type.Interface is null &&
             receiver.Type.TypeParameter is null)
@@ -2117,6 +2199,8 @@ public sealed class KernBinder
         var importedMatches = new List<BoundRoutine>();
         foreach (var import in scope.File.Imports)
         {
+            if (import.HasAlias)
+                continue;
             if (!modules.TryGetValue(import.FullName, out var imported))
                 continue;
             if (!imported.ExtensionGroups.TryGetValue(name.Text, out var exts))
@@ -2129,6 +2213,153 @@ public sealed class KernBinder
             result = BindExtensionOverload(importedMatches, receiver, call.Arguments, explicitTypeArgs, span, scope, depth, name.Text);
             return true;
         }
+        return false;
+    }
+
+    private bool TryBindClrExtensionCall(InvocationSyntax call, Token name, BoundExpression receiver,
+        IReadOnlyList<KernType> explicitTypeArgs, BoundSpan span, RoutineScope scope, int depth, out BoundClrCall result)
+    {
+        result = null!;
+        List<MethodInfo>? candidates = null;
+        var expectedArity = 1 + call.Arguments.Count;
+        foreach (var import in scope.File.Imports)
+        {
+            if (import.HasAlias || modules.ContainsKey(import.FullName))
+                continue;
+            var nsExts = GetClrExtensionsForNamespace(import.FullName);
+            if (!nsExts.TryGetValue(name.Text, out var group))
+                continue;
+            foreach (var m in group)
+            {
+                if (m.GetParameters().Length != expectedArity)
+                    continue;
+                if (explicitTypeArgs.Count > 0 && (!m.IsGenericMethod || m.GetGenericArguments().Length != explicitTypeArgs.Count))
+                    continue;
+                (candidates ??= []).Add(m);
+            }
+        }
+        if (candidates is null || candidates.Count == 0)
+            return false;
+
+        var allArgs = new BoundExpression[expectedArity];
+        allArgs[0] = receiver;
+        for (var i = 0; i < call.Arguments.Count; i++)
+            allArgs[i + 1] = BindExpression(call.Arguments[i], scope, depth + 1);
+
+        MethodInfo? best = null;
+        KernType bestResult = KernType.Void;
+        int[]? bestRanks = null;
+        BoundExpression[]? bestConverted = null;
+        IReadOnlyList<KernType>? bestTypeArgs = null;
+        var ambiguous = false;
+
+        foreach (var method in candidates)
+        {
+            if ((method.CallingConvention & CallingConventions.VarArgs) != 0)
+                continue;
+
+            Dictionary<Type, KernType>? methodMap = null;
+            KernType[]? usedMethodTypeArgs = null;
+            if (method.IsGenericMethod)
+            {
+                var def = method.IsGenericMethodDefinition ? method : method.GetGenericMethodDefinition();
+                var gParams = def.GetGenericArguments();
+                if (explicitTypeArgs.Count > 0)
+                {
+                    if (explicitTypeArgs.Count != gParams.Length)
+                        continue;
+                    usedMethodTypeArgs = explicitTypeArgs.ToArray();
+                    methodMap = new Dictionary<Type, KernType>();
+                    for (var g = 0; g < gParams.Length; g++)
+                        methodMap[gParams[g]] = usedMethodTypeArgs[g];
+                }
+                else
+                {
+                    if (!TryInferClrMethodTypeArgs(def, allArgs, null, out methodMap, out usedMethodTypeArgs))
+                        continue;
+                }
+            }
+
+            if (!TryImportClrMethodSignature(method, name.Position, out var paramTypes, out var candidateResult, out _, methodMap))
+                continue;
+
+            var ranks = ScoreOverload(allArgs, paramTypes);
+            if (ranks is null)
+                continue;
+
+            var cmp = bestRanks is null ? -1 : CompareRanks(ranks, bestRanks, best!.IsGenericMethod, method.IsGenericMethod);
+            if (cmp < 0)
+            {
+                best = method;
+                bestResult = candidateResult;
+                bestRanks = ranks;
+                ambiguous = false;
+                bestConverted = ConvertArguments(allArgs, paramTypes);
+                bestTypeArgs = usedMethodTypeArgs;
+            }
+            else if (cmp == 0)
+                ambiguous = true;
+        }
+
+        if (best is null)
+            return false;
+        if (ambiguous)
+            throw Error(span, $"Ambiguous extension method '{name.Text}'.");
+        if (best.IsGenericMethod && bestTypeArgs is { Count: > 0 })
+        {
+            var def = best.IsGenericMethodDefinition ? best : best.GetGenericMethodDefinition();
+            ValidateClrMethodTypeConstraints(def, bestTypeArgs.ToArray(), name);
+        }
+        if (receiver.Type.IsConst && !IsClrMethodConst(best))
+            throw Error(name, $"Cannot call non-const extension method '{best.DeclaringType?.FullName}.{name.Text}' on const receiver '{receiver.Type}'.");
+        result = new BoundClrCall(best, best.DeclaringType!, null, bestConverted!, bestResult, span, TypeArguments: bestTypeArgs);
+        return true;
+    }
+
+    private Dictionary<string, List<MethodInfo>> GetClrExtensionsForNamespace(string ns)
+    {
+        if (clrExtensionMethods.TryGetValue(ns, out var cached))
+            return cached;
+        cached = new Dictionary<string, List<MethodInfo>>(StringComparer.Ordinal);
+        clrExtensionMethods[ns] = cached;
+        EnsureClrTypeIndex();
+        if (!clrTypeIndex.TryGetValue(ns, out var types))
+            return cached;
+        foreach (var type in types)
+        {
+            if (!type.IsAbstract || !type.IsSealed || !HasExtensionAttribute(type))
+                continue;
+            MethodInfo[] methods;
+            try { methods = type.GetMethods(BindingFlags.Public | BindingFlags.Static); }
+            catch (Exception error) when (error is FileNotFoundException or FileLoadException or TypeLoadException) { continue; }
+            foreach (var method in methods)
+            {
+                if (!method.IsStatic || method.GetParameters().Length == 0 || !HasExtensionAttribute(method))
+                    continue;
+                if (!cached.TryGetValue(method.Name, out var list))
+                {
+                    list = [];
+                    cached[method.Name] = list;
+                }
+                list.Add(method);
+            }
+        }
+        return cached;
+    }
+
+    private static bool HasExtensionAttribute(MemberInfo member)
+    {
+        try
+        {
+            foreach (var attr in member.CustomAttributes)
+            {
+                if (attr.AttributeType.FullName == "System.Runtime.CompilerServices.ExtensionAttribute")
+                    return true;
+            }
+        }
+        catch (FileNotFoundException) { }
+        catch (FileLoadException) { }
+        catch (TypeLoadException) { }
         return false;
     }
 
@@ -2225,6 +2456,27 @@ public sealed class KernBinder
                 return new BoundClrCall(method, typeof(Nullable<>), receiver, [defaultVal], inner, span);
             }
             throw Error(name, "'GetValueOrDefault' accepts 0 or 1 argument.");
+        }
+        if (name.Text == "ToString" && call.Arguments.Count == 0)
+        {
+            var objectType = FindClrType("System.Object", name) ?? typeof(object);
+            var method = objectType.GetMethod("ToString", Type.EmptyTypes)!;
+            return new BoundClrCall(method, objectType, receiver, [], KernType.String, span);
+        }
+        if (name.Text == "GetHashCode" && call.Arguments.Count == 0)
+        {
+            var objectType = FindClrType("System.Object", name) ?? typeof(object);
+            var method = objectType.GetMethod("GetHashCode", Type.EmptyTypes)!;
+            return new BoundClrCall(method, objectType, receiver, [], new KernType(PrimitiveTypeCode.Int32), span);
+        }
+        if (name.Text == "Equals" && call.Arguments.Count == 1)
+        {
+            var objectType = FindClrType("System.Object", name) ?? typeof(object);
+            var nullableObj = KernType.Object.AsNullable;
+            var arg = BindExpression(call.Arguments[0], scope, depth + 1, expectedType: nullableObj);
+            arg = RequireType(call.Arguments[0].Token, nullableObj, arg, "Argument");
+            var method = objectType.GetMethod("Equals", [objectType])!;
+            return new BoundClrCall(method, objectType, receiver, [arg], KernType.Boolean, span);
         }
         throw Error(name, $"Nullable value type '{receiver.Type}' has no method '{name.Text}'.");
     }
@@ -2556,6 +2808,7 @@ public sealed class KernBinder
         int[]? bestRanks = null;
         BoundExpression[]? bestConverted = null;
         IReadOnlyList<KernType>? bestTypeArgs = null;
+        bool bestNeedsConstraintCheck = false;
         var ambiguous = false;
         string? unsupportedReason = null;
 
@@ -2569,6 +2822,7 @@ public sealed class KernBinder
 
             Dictionary<Type, KernType>? methodMap = clrMap;
             KernType[]? usedMethodTypeArgs = null;
+            var needsConstraintCheck = false;
             if (method.IsGenericMethod)
             {
                 var def = method.IsGenericMethodDefinition ? method : method.GetGenericMethodDefinition();
@@ -2583,9 +2837,13 @@ public sealed class KernBinder
                         methodMap[gParams[g]] = usedMethodTypeArgs[g];
                     ValidateClrMethodTypeConstraints(def, usedMethodTypeArgs, site);
                 }
+                else if (exactSignature is null && TryInferClrMethodTypeArgs(def, arguments, clrMap, out methodMap, out usedMethodTypeArgs))
+                {
+                    needsConstraintCheck = true;
+                }
                 else
                 {
-                    unsupportedReason ??= "generic methods are not supported";
+                    unsupportedReason ??= "could not infer generic type arguments";
                     continue;
                 }
             }
@@ -2619,6 +2877,7 @@ public sealed class KernBinder
                 ambiguous = false;
                 bestConverted = ConvertArguments(arguments, paramTypes);
                 bestTypeArgs = usedMethodTypeArgs;
+                bestNeedsConstraintCheck = needsConstraintCheck;
             }
             else if (cmp == 0)
                 ambiguous = true;
@@ -2632,7 +2891,87 @@ public sealed class KernBinder
                 throw Error(site, $"No supported {(instance ? "instance" : "static")} .NET overload for '{type.FullName}.{name}' ({unsupportedReason}).");
             throw Error(site, $"No supported {(instance ? "instance" : "static")} .NET overload for '{type.FullName}.{name}' matches the argument types.");
         }
+        if (bestNeedsConstraintCheck && bestTypeArgs is { Count: > 0 })
+        {
+            var def = best.IsGenericMethodDefinition ? best : best.GetGenericMethodDefinition();
+            ValidateClrMethodTypeConstraints(def, bestTypeArgs.ToArray(), site);
+        }
         return (best, bestResult, bestConverted!, bestTypeArgs);
+    }
+
+    private static bool TryInferClrMethodTypeArgs(MethodInfo methodDef, BoundExpression[] arguments,
+        Dictionary<Type, KernType>? baseMap, out Dictionary<Type, KernType> methodMap, out KernType[] typeArgs)
+    {
+        methodMap = baseMap is null ? new Dictionary<Type, KernType>() : new Dictionary<Type, KernType>(baseMap);
+        typeArgs = [];
+        var gParams = methodDef.GetGenericArguments();
+        var parameters = methodDef.GetParameters();
+        var inferred = new Dictionary<int, KernType>();
+
+        for (var i = 0; i < parameters.Length && i < arguments.Length; i++)
+        {
+            if (arguments[i] is BoundNull)
+                continue;
+            TryInferClrTypeArgs(parameters[i].ParameterType, arguments[i].Type, inferred);
+        }
+
+        if (inferred.Count < gParams.Length)
+            return false;
+
+        typeArgs = new KernType[gParams.Length];
+        for (var i = 0; i < gParams.Length; i++)
+        {
+            if (!inferred.TryGetValue(gParams[i].GenericParameterPosition, out var arg))
+                return false;
+            typeArgs[i] = arg;
+            methodMap[gParams[i]] = arg;
+        }
+        return true;
+    }
+
+    private static bool TryInferClrTypeArgs(Type pattern, KernType actual, Dictionary<int, KernType> inferred)
+    {
+        if (pattern.IsByRef && pattern.GetElementType() is { } byRefInner)
+            return TryInferClrTypeArgs(byRefInner, actual.IsByRef ? actual.WithoutByRef : actual, inferred);
+        if (pattern.IsGenericParameter)
+        {
+            if (!pattern.IsGenericMethodParameter)
+                return false;
+            var candidate = actual.WithoutConst;
+            var pos = pattern.GenericParameterPosition;
+            if (!inferred.TryGetValue(pos, out var existing))
+            {
+                inferred[pos] = candidate;
+                return true;
+            }
+            return existing == candidate;
+        }
+        if (pattern.IsArray)
+        {
+            if (pattern.GetArrayRank() != 1 || !pattern.Name.EndsWith("[]", StringComparison.Ordinal))
+                return false;
+            if (actual.ArrayDepth > 0 && pattern.GetElementType() is { } elem)
+                return TryInferClrTypeArgs(elem, actual.ElementType, inferred);
+            return false;
+        }
+        if (NullableMetadata.IsNullableValueType(pattern))
+        {
+            var inner = pattern.GetGenericArguments()[0];
+            return TryInferClrTypeArgs(inner, actual.IsNullableValueType ? actual.NonNullable : actual, inferred);
+        }
+        if (pattern.IsGenericType)
+        {
+            var patDef = pattern.IsGenericTypeDefinition ? pattern : pattern.GetGenericTypeDefinition();
+            var patArgs = pattern.GetGenericArguments();
+            if (actual.ClrType is { } actClr && actual.GenericArguments.Count == patArgs.Length && SameClrTypeOrCore(actClr, patDef))
+            {
+                var ok = true;
+                for (var i = 0; i < patArgs.Length; i++)
+                    ok &= TryInferClrTypeArgs(patArgs[i], actual.GenericArguments[i], inferred);
+                return ok;
+            }
+        }
+        return false;
     }
 
     private static bool SameTypesExact(KernType[] expected, KernType[] actual)
@@ -3300,6 +3639,8 @@ public sealed class KernBinder
                 ModuleScope? matchedModule = null;
                 foreach (var import in file.Imports)
                 {
+                    if (import.HasAlias)
+                        continue;
                     if (!modules.TryGetValue(import.FullName, out var imported) || !imported.TryGetType(id, out var candidate))
                         continue;
                     if (raw is not null && raw.Value != candidate)
@@ -3415,6 +3756,8 @@ public sealed class KernBinder
         ModuleScope? matchedModule = null;
         foreach (var import in file.Imports)
         {
+            if (import.HasAlias)
+                continue;
             if (!modules.TryGetValue(import.FullName, out var imported) || !imported.FunctionGroups.TryGetValue(name.Text, out var candidate))
                 continue;
             if (match is not null && match != candidate)
@@ -3479,35 +3822,39 @@ public sealed class KernBinder
         return match;
     }
 
-    private bool ClrNamespaceExists(string ns)
+    private void EnsureClrTypeIndex()
     {
-        if (clrTypeIndex.Count == 0)
+        if (clrTypeIndex.Count != 0)
+            return;
+        var assembliesToScan = new List<Assembly>(references);
+        if (!targetReferences)
         {
-            var assembliesToScan = new List<Assembly>(references);
-            if (!targetReferences)
+            assembliesToScan.Add(typeof(object).Assembly);
+            assembliesToScan.Add(typeof(Console).Assembly);
+            assembliesToScan.Add(typeof(List<>).Assembly);
+        }
+        foreach (var assembly in assembliesToScan)
+        {
+            Type[] types;
+            try { types = assembly.GetExportedTypes(); }
+            catch (Exception error) when (error is FileNotFoundException or FileLoadException or TypeLoadException) { continue; }
+            foreach (var type in types)
             {
-                assembliesToScan.Add(typeof(object).Assembly);
-                assembliesToScan.Add(typeof(Console).Assembly);
-                assembliesToScan.Add(typeof(List<>).Assembly);
-            }
-            foreach (var assembly in assembliesToScan)
-            {
-                Type[] types;
-                try { types = assembly.GetExportedTypes(); }
-                catch (Exception error) when (error is FileNotFoundException or FileLoadException or TypeLoadException) { continue; }
-                foreach (var type in types)
+                if (string.IsNullOrEmpty(type.Namespace))
+                    continue;
+                if (!clrTypeIndex.TryGetValue(type.Namespace, out var list))
                 {
-                    if (string.IsNullOrEmpty(type.Namespace))
-                        continue;
-                    if (!clrTypeIndex.TryGetValue(type.Namespace, out var list))
-                    {
-                        list = [];
-                        clrTypeIndex.Add(type.Namespace, list);
-                    }
-                    list.Add(type);
+                    list = [];
+                    clrTypeIndex.Add(type.Namespace, list);
                 }
+                list.Add(type);
             }
         }
+    }
+
+    private bool ClrNamespaceExists(string ns)
+    {
+        EnsureClrTypeIndex();
         return clrTypeIndex.ContainsKey(ns);
     }
 
@@ -3777,6 +4124,8 @@ public sealed class KernBinder
         "System.UInt64" => PrimitiveTypeCode.UInt64,
         "System.Single" => PrimitiveTypeCode.Single,
         "System.Double" => PrimitiveTypeCode.Double,
+        "System.IntPtr" => PrimitiveTypeCode.IntPtr,
+        "System.UIntPtr" => PrimitiveTypeCode.UIntPtr,
         "System.String" => PrimitiveTypeCode.String,
         "System.Object" => PrimitiveTypeCode.Object,
         _ => null,
@@ -3863,7 +4212,68 @@ public sealed class KernBinder
                     return ImplementsClrInterface(clrAct, clrTarget);
                 return IsSameOrDerivedClr(clrAct, clrTarget);
             }
+            if (act.Primitive != default && act.ArrayDepth == 0 && clrTarget.IsInterface)
+                return PrimitiveImplementsClrInterface(act, exp);
         }
+        return false;
+    }
+
+    private static bool SameClrTypeOrCore(Type? left, Type? right)
+    {
+        if (KernType.SameClrType(left, right))
+            return true;
+        if (left is null || right is null || !IsCoreAssembly(left) || !IsCoreAssembly(right))
+            return false;
+        var leftName = left.IsGenericType && !left.IsGenericTypeDefinition ? left.GetGenericTypeDefinition().FullName : left.FullName;
+        var rightName = right.IsGenericType && !right.IsGenericTypeDefinition ? right.GetGenericTypeDefinition().FullName : right.FullName;
+        return leftName == rightName;
+    }
+
+    private static bool PrimitiveImplementsClrInterface(KernType primitive, KernType target)
+    {
+        var clrTarget = target.ClrType!;
+        var runtimeType = primitive.ClrPrimitive;
+        try
+        {
+            foreach (var iface in runtimeType.GetInterfaces())
+            {
+                if (!SameClrTypeOrCore(iface, clrTarget))
+                    continue;
+                if (target.GenericArguments.Count == 0 && !iface.IsGenericType)
+                    return true;
+                if (target.GenericArguments.Count > 0 && iface.IsGenericType)
+                {
+                    var ifaceArgs = iface.GetGenericArguments();
+                    if (ifaceArgs.Length != target.GenericArguments.Count)
+                        continue;
+                    var allMatch = true;
+                    for (var i = 0; i < ifaceArgs.Length; i++)
+                    {
+                        var argCode = ClrValueType(ifaceArgs[i]);
+                        if (argCode is not null)
+                        {
+                            if (target.GenericArguments[i].Primitive != argCode.Value ||
+                                target.GenericArguments[i].ArrayDepth != 0 ||
+                                target.GenericArguments[i].IsNullable)
+                            {
+                                allMatch = false;
+                                break;
+                            }
+                        }
+                        else if (target.GenericArguments[i].ClrType is null || !SameClrTypeOrCore(ifaceArgs[i], target.GenericArguments[i].ClrType))
+                        {
+                            allMatch = false;
+                            break;
+                        }
+                    }
+                    if (allMatch)
+                        return true;
+                }
+            }
+        }
+        catch (FileNotFoundException) { }
+        catch (FileLoadException) { }
+        catch (TypeLoadException) { }
         return false;
     }
 

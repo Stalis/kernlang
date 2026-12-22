@@ -32,16 +32,19 @@ public abstract class IlEmitter
     private MethodDefinitionHandle isByRefLikeCtor;
     private MethodDefinitionHandle isReadOnlyCtor;
     private MethodDefinitionHandle constAttrCtor;
+    private MethodDefinitionHandle extensionAttrCtor;
     private bool nullableAttributesEmitted;
     private bool isByRefLikeEmitted;
     private bool isReadOnlyEmitted;
     private bool constAttrEmitted;
+    private bool extensionAttrEmitted;
 
     private readonly List<(EntityHandle Parent, byte[] Flags)> pendingNullableAttributes = [];
     private readonly List<(EntityHandle Parent, byte Flag)> pendingNullableContextAttributes = [];
     private readonly List<EntityHandle> pendingIsByRefLike = [];
     private readonly List<EntityHandle> pendingIsReadOnly = [];
     private readonly List<EntityHandle> pendingConstAttributes = [];
+    private readonly List<EntityHandle> pendingExtensionAttributes = [];
     private readonly List<(EntityHandle Owner, int Index, string Name, GenericParameterAttributes Attributes, SlotType[] Constraints)> pendingGenericParams = [];
 
     private readonly record struct AssemblyKey(string Name, Version? Version, string? Culture, string? PublicKeyToken);
@@ -52,11 +55,11 @@ public abstract class IlEmitter
     {
     }
 
-    protected IlEmitter(string assemblyName, bool library, bool customDefaultModule)
+    protected IlEmitter(string assemblyName, bool library, bool customDefaultModule, Version? assemblyVersion = null)
     {
         bodyEncoder = new MethodBodyStreamEncoder(bodies);
         metadata.AddModule(0, metadata.GetOrAddString(assemblyName + ".dll"), metadata.GetOrAddGuid(Guid.NewGuid()), default, default);
-        metadata.AddAssembly(metadata.GetOrAddString(assemblyName), new Version(1, 0, 0, 0), default, default, 0, AssemblyHashAlgorithm.None);
+        metadata.AddAssembly(metadata.GetOrAddString(assemblyName), assemblyVersion ?? new Version(1, 0, 0, 0), default, default, 0, AssemblyHashAlgorithm.None);
 
         var firstField = MetadataTokens.FieldDefinitionHandle(1);
         var firstMethod = MetadataTokens.MethodDefinitionHandle(1);
@@ -74,11 +77,11 @@ public abstract class IlEmitter
     protected TypeDefinitionHandle GetNextTypeDefinition(int offset = 0) =>
         MetadataTokens.TypeDefinitionHandle(metadata.GetRowCount(TableIndex.TypeDef) + offset + 1);
 
-    protected void DefineStaticClass(string? @namespace, string name, bool isPublic, MethodDefinitionHandle firstMethod, FieldDefinitionHandle firstField)
+    protected TypeDefinitionHandle DefineStaticClass(string? @namespace, string name, bool isPublic, MethodDefinitionHandle firstMethod, FieldDefinitionHandle firstField)
     {
         var attributes = TypeAttributes.Abstract | TypeAttributes.Sealed | (isPublic ? TypeAttributes.Public : TypeAttributes.NotPublic);
         var ns = string.IsNullOrEmpty(@namespace) ? default : metadata.GetOrAddString(@namespace);
-        metadata.AddTypeDefinition(attributes, ns, metadata.GetOrAddString(name), ReferenceType(typeof(object)), firstField, firstMethod);
+        return metadata.AddTypeDefinition(attributes, ns, metadata.GetOrAddString(name), ReferenceType(typeof(object)), firstField, firstMethod);
     }
 
     protected TypeDefinitionHandle DefineAggregate(string name, MethodDefinitionHandle firstMethod, FieldDefinitionHandle firstField,
@@ -138,6 +141,7 @@ public abstract class IlEmitter
     protected void RecordIsByRefLike(EntityHandle target) => pendingIsByRefLike.Add(target);
     protected void RecordIsReadOnly(EntityHandle target) => pendingIsReadOnly.Add(target);
     protected void RecordConstAttribute(EntityHandle target) => pendingConstAttributes.Add(target);
+    protected void RecordExtensionAttribute(EntityHandle target) => pendingExtensionAttributes.Add(target);
 
     protected void RecordGenericParameter(EntityHandle owner, int index, string name,
         GenericParameterAttributes attributes, SlotType[] constraints) =>
@@ -319,11 +323,12 @@ public abstract class IlEmitter
         int genericParamCount, IReadOnlyList<ParameterSlot> parameters, SlotType? result)
     {
         var specHandle = ReferenceTypeSpecification(ownerSpec);
-        var sig = DefinedMethodSignature(parameters, result, isInstance, genericParamCount);
-        var sigKey = $"{isInstance}:{genericParamCount}:{parameters.Count}:{result?.ToString()}";
+        var paramKey = string.Join(",", parameters.Select(p => FormatSlotKey(p.Type)));
+        var sigKey = $"{isInstance}:{genericParamCount}:({paramKey})->{(result is { } r ? FormatSlotKey(r) : "void")}";
         var key = ((EntityHandle)specHandle, name, sigKey);
         if (!genericMemberRefs.TryGetValue(key, out var handle))
         {
+            var sig = DefinedMethodSignature(parameters, result, isInstance, genericParamCount);
             handle = metadata.AddMemberReference(specHandle, metadata.GetOrAddString(name), sig);
             genericMemberRefs.Add(key, handle);
         }
@@ -333,7 +338,7 @@ public abstract class IlEmitter
     protected MemberReferenceHandle ReferenceFieldOnTypeSpec(SlotType ownerSpec, string name, SlotType fieldType)
     {
         var specHandle = ReferenceTypeSpecification(ownerSpec);
-        var key = ((EntityHandle)specHandle, "F:" + name, fieldType.ToString());
+        var key = ((EntityHandle)specHandle, "F:" + name, FormatSlotKey(fieldType));
         if (!genericMemberRefs.TryGetValue(key, out var handle))
         {
             var sig = new BlobBuilder();
@@ -342,6 +347,14 @@ public abstract class IlEmitter
             genericMemberRefs.Add(key, handle);
         }
         return handle;
+    }
+
+    private static string FormatSlotKey(SlotType s)
+    {
+        var args = s.GenericArguments is { Length: > 0 } ga
+            ? "<" + string.Join(",", ga.Select(FormatSlotKey)) + ">"
+            : "";
+        return $"{(int)s.Primitive}:{MetadataTokens.GetToken(s.Handle):X8}:{s.IsValueType}:{s.ArrayDepth}:{s.IsNullableValueType}:{s.IsByRef}:{s.TypeParameterIndex}:{s.MethodParameterIndex}{args}";
     }
 
     protected MethodSpecificationHandle ReferenceMethodSpecification(EntityHandle method, ReadOnlySpan<SlotType> typeArguments)
@@ -539,6 +552,8 @@ public abstract class IlEmitter
             PrimitiveTypeCode.UInt64 => typeof(ulong),
             PrimitiveTypeCode.Single => typeof(float),
             PrimitiveTypeCode.Double => typeof(double),
+            PrimitiveTypeCode.IntPtr => typeof(IntPtr),
+            PrimitiveTypeCode.UIntPtr => typeof(UIntPtr),
             PrimitiveTypeCode.String => typeof(string),
             PrimitiveTypeCode.Object => typeof(object),
             _ => throw new InvalidOperationException($"Unsupported CLR primitive '{primitive}'."),
@@ -744,7 +759,8 @@ public abstract class IlEmitter
         var hasByRefLike = pendingIsByRefLike.Count > 0;
         var hasReadOnly = pendingIsReadOnly.Count > 0;
         var hasConst = pendingConstAttributes.Count > 0;
-        if (!hasNullable && !hasByRefLike && !hasReadOnly && !hasConst)
+        var hasExtension = pendingExtensionAttributes.Count > 0;
+        if (!hasNullable && !hasByRefLike && !hasReadOnly && !hasConst && !hasExtension)
             return;
 
         if (hasNullable && !nullableAttributesEmitted)
@@ -767,11 +783,16 @@ public abstract class IlEmitter
             constAttrCtor = EmitMarkerAttribute("Kern.Runtime.CompilerServices", "ConstAttribute", isPublic: true);
             constAttrEmitted = true;
         }
+        if (hasExtension && !extensionAttrEmitted)
+        {
+            extensionAttrCtor = EmitMarkerAttribute("System.Runtime.CompilerServices", "ExtensionAttribute");
+            extensionAttrEmitted = true;
+        }
 
         var emptyBlob = metadata.GetOrAddBlob(new byte[] { 1, 0, 0, 0 });
         var entries = new List<(int SortKey, EntityHandle Parent, MethodDefinitionHandle Ctor, BlobHandle Blob)>(
             pendingNullableAttributes.Count + pendingNullableContextAttributes.Count +
-            pendingIsByRefLike.Count + pendingIsReadOnly.Count + pendingConstAttributes.Count);
+            pendingIsByRefLike.Count + pendingIsReadOnly.Count + pendingConstAttributes.Count + pendingExtensionAttributes.Count);
 
         foreach (var (parent, flags) in pendingNullableAttributes)
         {
@@ -809,6 +830,8 @@ public abstract class IlEmitter
             entries.Add((CodedIndex.HasCustomAttribute(target), target, isReadOnlyCtor, emptyBlob));
         foreach (var target in pendingConstAttributes)
             entries.Add((CodedIndex.HasCustomAttribute(target), target, constAttrCtor, emptyBlob));
+        foreach (var target in pendingExtensionAttributes)
+            entries.Add((CodedIndex.HasCustomAttribute(target), target, extensionAttrCtor, emptyBlob));
 
         entries.Sort(static (a, b) => a.SortKey.CompareTo(b.SortKey));
         foreach (var (_, parent, ctor, blob) in entries)

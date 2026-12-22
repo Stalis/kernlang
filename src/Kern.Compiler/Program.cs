@@ -15,6 +15,7 @@ static Command CreateCommand(string name, bool run)
     var sourceList = new Option<string?>("--source-list") { Description = "File containing source paths, one per line.", Hidden = true };
     var referenceList = new Option<string?>("--reference-list") { Description = "File containing compile-time reference paths.", Hidden = true };
     var assemblyName = new Option<string?>("--assembly-name") { Description = "Name of the output assembly." };
+    var assemblyVersion = new Option<string?>("--assembly-version") { Description = "Assembly version (e.g., 1.2.3.4)." };
     var output = new Option<string>("--output", "-o")
     {
         Description = "Directory for build output (default: ./bin).",
@@ -31,15 +32,17 @@ static Command CreateCommand(string name, bool run)
     command.Options.Add(sourceList);
     command.Options.Add(referenceList);
     command.Options.Add(assemblyName);
+    command.Options.Add(assemblyVersion);
     command.Options.Add(references);
     if (!run)
         command.Options.Add(library);
-    command.SetAction(result => Compile(result.GetValue(source) ?? [], result.GetValue(sourceList), result.GetValue(assemblyName), result.GetValue(output)!,
+    command.SetAction(result => Compile(result.GetValue(source) ?? [], result.GetValue(sourceList), result.GetValue(assemblyName),
+        result.GetValue(assemblyVersion), result.GetValue(output)!,
         result.GetValue(references) ?? [], result.GetValue(referenceList), !run && result.GetValue(library), run));
     return command;
 }
 
-static int Compile(string[] sources, string? sourceList, string? requestedName, string outputPath, IReadOnlyList<string> references, string? referenceList, bool library, bool run)
+static int Compile(string[] sources, string? sourceList, string? requestedName, string? requestedVersion, string outputPath, IReadOnlyList<string> references, string? referenceList, bool library, bool run)
 {
     string? staging = null;
     try
@@ -52,6 +55,17 @@ static int Compile(string[] sources, string? sourceList, string? requestedName, 
         if (string.IsNullOrWhiteSpace(name) || name is "." or ".." || name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 ||
             name.Contains('/') || name.Contains('\\'))
             throw new ArgumentException("The assembly name must be a valid file name.");
+        Version? parsedVersion = null;
+        if (!string.IsNullOrWhiteSpace(requestedVersion))
+        {
+            var normalized = requestedVersion.Split(['-', '+'], 2)[0];
+            if (!Version.TryParse(normalized, out parsedVersion))
+                throw new ArgumentException($"Invalid assembly version '{requestedVersion}'.");
+            if (parsedVersion.Build < 0 || parsedVersion.Revision < 0)
+                parsedVersion = new Version(parsedVersion.Major, parsedVersion.Minor,
+                    parsedVersion.Build < 0 ? 0 : parsedVersion.Build,
+                    parsedVersion.Revision < 0 ? 0 : parsedVersion.Revision);
+        }
 
         var units = new List<CompilationUnitSyntax>();
         foreach (var source in paths)
@@ -67,7 +81,7 @@ static int Compile(string[] sources, string? sourceList, string? requestedName, 
         var compileReferences = referenceList is null ? references : File.ReadAllLines(referenceList).Where(path => !string.IsNullOrWhiteSpace(path)).ToArray();
         using var assemblies = compileReferences.Count == 0 ? null : new AssemblyReferences(compileReferences, name, referenceList is not null);
         var bound = KernBinder.BindUnits(units, library, assemblies?.Assemblies, referenceList is not null);
-        var image = KernIlEmitter.Emit(bound, name);
+        var image = KernIlEmitter.Emit(bound, name, parsedVersion);
 
         var output = Directory.CreateDirectory(outputPath).FullName;
         staging = Path.Combine(output, ".kern-" + Guid.NewGuid().ToString("N"));

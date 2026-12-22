@@ -88,10 +88,11 @@ public readonly struct KernType : IEquatable<KernType>
             or PrimitiveTypeCode.Int16 or PrimitiveTypeCode.UInt16
             or PrimitiveTypeCode.Int32 or PrimitiveTypeCode.UInt32
             or PrimitiveTypeCode.Int64 or PrimitiveTypeCode.UInt64
-            or PrimitiveTypeCode.Single or PrimitiveTypeCode.Double);
+            or PrimitiveTypeCode.Single or PrimitiveTypeCode.Double
+            or PrimitiveTypeCode.IntPtr or PrimitiveTypeCode.UIntPtr);
 
-    public bool IsReferenceType => !IsVoid && !IsByRef && !IsValueType && typeParameter is null ||
-        (typeParameter is { RequireClass: true } && !IsByRef && ArrayDepth == 0);
+    public bool IsReferenceType => !IsVoid && !IsByRef && !IsValueType && TypeParameter is null ||
+        (TypeParameter is { RequireClass: true } && !IsByRef);
     public bool IsNullableValueType => IsNullable && IsValueType && !IsByRef;
     public bool IsEnum => ArrayDepth == 0 && !IsNullable && !IsByRef && (enumType is not null || clrType is { IsEnum: true });
     public bool IsByRefLike => !IsByRef && ArrayDepth == 0 && (aggregate is { IsRefStruct: true } || clrType is { IsByRefLike: true });
@@ -183,6 +184,8 @@ public readonly struct KernType : IEquatable<KernType>
         PrimitiveTypeCode.UInt64 => typeof(ulong),
         PrimitiveTypeCode.Single => typeof(float),
         PrimitiveTypeCode.Double => typeof(double),
+        PrimitiveTypeCode.IntPtr => typeof(IntPtr),
+        PrimitiveTypeCode.UIntPtr => typeof(UIntPtr),
         PrimitiveTypeCode.String => typeof(string),
         PrimitiveTypeCode.Object => typeof(object),
         _ => throw new InvalidOperationException("Unsupported CLR primitive type."),

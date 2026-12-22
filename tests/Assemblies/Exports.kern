@@ -1,3 +1,5 @@
+import Foreign
+
 fn answer(): Int32 {
     var initial = Foreign.Arithmetic.Initial
     Foreign.Arithmetic.RejectNegative(initial)
@@ -78,3 +80,97 @@ struct ReadOnlyCounter {
     init(count: i32) { self.count = count }
     public const fn read(): i32 { return self.count }
 }
+
+// Phase 0 tests:
+fn inferIdentityInt(x: i32): i32 {
+    return Foreign.Arithmetic.Identity(x)
+}
+
+fn inferIdentityStr(s: string): string {
+    return Foreign.Arithmetic.Identity(s)
+}
+
+fn readReadonlyPoint(p: const Foreign.ReadonlyPoint): i32 {
+    return p.GetX()
+}
+
+fn (self: i32) plusTwo(): i32 {
+    return self + 2
+}
+
+fn callClrExtension(s: string): string {
+    return s.Exclaim()
+}
+
+class KernOverloaded: Foreign.IOverloaded {
+    public fn Format(value: i32): string { return value.ToString() }
+    public fn Format(value: string): string { return System.String.Concat("s:", value) }
+}
+
+class KernOverloadedBase: Foreign.OverloadedBase {
+    public override fn Render(value: i32): string { return value.ToString() }
+    public override fn Render(value: string): string { return System.String.Concat("r:", value) }
+}
+
+fn intPtrRoundtrip(x: i64): i64 {
+    var p: System.IntPtr = new System.IntPtr(x)
+    return p.ToInt64()
+}
+
+fn uintPtrRoundtrip(x: u64): u64 {
+    var p: System.UIntPtr = new System.UIntPtr(x)
+    return p.ToUInt64()
+}
+
+fn compareIntViaInterface(a: i32, b: i32): i32 {
+    var cmp: System.IComparable = a
+    return cmp.CompareTo(b)
+}
+
+fn compareIntViaClrMethod(a: i32, b: i32): i32 {
+    return Foreign.Arithmetic.CompareAny(a, b)
+}
+
+fn formatIntViaInterface(a: i32): string {
+    var fmt: System.IFormattable = a
+    return fmt.ToString("D3", null)
+}
+
+fn nullableToString(n: i32?): string {
+    return n.ToString()
+}
+
+fn nullableGetHashCode(n: i32?): i32 {
+    return n.GetHashCode()
+}
+
+fn nullableEquals(n: i32?, other: object?): bool {
+    return n.Equals(other)
+}
+
+class OverloadBox<T> {
+    public tag: string
+    init(x: i32) { self.tag = x.ToString() }
+    init(x: string) { self.tag = x }
+    public fn pick(x: i32): string { return System.String.Concat("i:", x.ToString()) }
+    public fn pick(x: string): string { return System.String.Concat("s:", x) }
+}
+
+fn testOverloadBox(): string {
+    var one: i32 = 1
+    var two: i32 = 2
+    var b1 = new OverloadBox<i64>(one)
+    var b2 = new OverloadBox<i64>("hi")
+    return System.String.Concat(System.String.Concat(b1.tag, b2.tag), System.String.Concat(b1.pick(two), b2.pick("x")))
+}
+
+fn needClass<T>(x: T): bool where T: class { return true }
+fn wrapGenericArray<T>(arr: T[]): bool { return needClass<T[]>(arr) }
+fn testGenericArrayClassConstraint(): bool {
+    var a = new i32[1]
+    return wrapGenericArray<i32>(a)
+}
+
+fn remF32(a: f32, b: f32): f32 { return a % b }
+fn remI8(a: i8, b: i8): i8 { return a % b }
+fn remU8(a: u8, b: u8): u8 { return a % b }

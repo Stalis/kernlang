@@ -87,11 +87,25 @@ internal static class NullableMetadata
 
     private static byte? FindContextFlag(MemberInfo? member)
     {
-        for (; member is not null; member = member.DeclaringType)
+        if (member is null)
+            return null;
+        for (var current = member; current is not null; current = current.DeclaringType)
         {
-            if (FindContextAttribute(member.CustomAttributes) is { } flag)
+            if (FindContextAttribute(current.CustomAttributes) is { } flag)
                 return flag;
         }
+        try
+        {
+            var module = member.Module;
+            if (FindContextAttribute(module.CustomAttributes) is { } moduleFlag)
+                return moduleFlag;
+            if (FindContextAttribute(module.Assembly.CustomAttributes) is { } assemblyFlag)
+                return assemblyFlag;
+        }
+        catch (FileNotFoundException) { }
+        catch (FileLoadException) { }
+        catch (TypeLoadException) { }
+        catch (NotSupportedException) { }
         return null;
     }
 

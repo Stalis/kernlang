@@ -15,14 +15,14 @@ public sealed class KernIlEmitter : IlEmitter
     private readonly string assemblyName;
     private readonly bool library;
 
-    private KernIlEmitter(string assemblyName, bool library) : base(assemblyName, library, customDefaultModule: true)
+    private KernIlEmitter(string assemblyName, bool library, Version? assemblyVersion = null) : base(assemblyName, library, customDefaultModule: true, assemblyVersion)
     {
         this.assemblyName = assemblyName;
         this.library = library;
     }
 
-    public static BlobBuilder Emit(BoundProgram program, string assemblyName) =>
-        new KernIlEmitter(assemblyName, program.EntryPoint is null).EmitProgram(program);
+    public static BlobBuilder Emit(BoundProgram program, string assemblyName, Version? assemblyVersion = null) =>
+        new KernIlEmitter(assemblyName, program.EntryPoint is null, assemblyVersion).EmitProgram(program);
 
     private BlobBuilder EmitProgram(BoundProgram program)
     {
@@ -85,8 +85,10 @@ public sealed class KernIlEmitter : IlEmitter
         foreach (var module in modules)
         {
             var (ns, typeName, isPublic) = moduleTypes[module];
-            DefineStaticClass(ns, typeName, isPublic, MetadataTokens.MethodDefinitionHandle(methodCursor),
+            var moduleHandle = DefineStaticClass(ns, typeName, isPublic, MetadataTokens.MethodDefinitionHandle(methodCursor),
                 MetadataTokens.FieldDefinitionHandle(firstField));
+            if (module.Functions.Any(f => f.IsExtension))
+                RecordExtensionAttribute(moduleHandle);
             methodCursor += module.Functions.Count;
         }
 
@@ -387,6 +389,8 @@ public sealed class KernIlEmitter : IlEmitter
             if (routine.Owner is { IsStruct: true })
                 RecordIsReadOnly(methodHandle);
         }
+        if (routine.IsExtension)
+            RecordExtensionAttribute(methodHandle);
     }
 
     private EntityHandle GetBaseConstructorHandle(KernType? baseType, BoundRoutine ctor)
@@ -595,6 +599,7 @@ public sealed class KernIlEmitter : IlEmitter
             PrimitiveTypeCode.Char or PrimitiveTypeCode.Int16 or PrimitiveTypeCode.UInt16 => ILOpCode.Stind_i2,
             PrimitiveTypeCode.Int32 or PrimitiveTypeCode.UInt32 => ILOpCode.Stind_i4,
             PrimitiveTypeCode.Int64 or PrimitiveTypeCode.UInt64 => ILOpCode.Stind_i8,
+            PrimitiveTypeCode.IntPtr or PrimitiveTypeCode.UIntPtr => ILOpCode.Stind_i,
             PrimitiveTypeCode.Single => ILOpCode.Stind_r4,
             PrimitiveTypeCode.Double => ILOpCode.Stind_r8,
             _ => ILOpCode.Stind_ref,
@@ -625,6 +630,7 @@ public sealed class KernIlEmitter : IlEmitter
             PrimitiveTypeCode.Int32 => ILOpCode.Ldind_i4,
             PrimitiveTypeCode.UInt32 => ILOpCode.Ldind_u4,
             PrimitiveTypeCode.Int64 or PrimitiveTypeCode.UInt64 => ILOpCode.Ldind_i8,
+            PrimitiveTypeCode.IntPtr or PrimitiveTypeCode.UIntPtr => ILOpCode.Ldind_i,
             PrimitiveTypeCode.Single => ILOpCode.Ldind_r4,
             PrimitiveTypeCode.Double => ILOpCode.Ldind_r8,
             _ => ILOpCode.Ldind_ref,
@@ -1166,7 +1172,7 @@ public sealed class KernIlEmitter : IlEmitter
         };
         il.OpCode(opcode);
 
-        if (op is BoundBinaryOperator.Add or BoundBinaryOperator.Subtract or BoundBinaryOperator.Multiply or BoundBinaryOperator.Divide)
+        if (op is BoundBinaryOperator.Add or BoundBinaryOperator.Subtract or BoundBinaryOperator.Multiply or BoundBinaryOperator.Divide or BoundBinaryOperator.Remainder)
             EmitSubWordCheck(il, operandType.Primitive);
         if (op is BoundBinaryOperator.NotEqual or BoundBinaryOperator.LessOrEqual or BoundBinaryOperator.GreaterOrEqual)
             EmitLogicalNot(il);
@@ -1384,6 +1390,12 @@ public sealed class KernIlEmitter : IlEmitter
 
         if (isNullableReceiver)
         {
+            if (call.Method.Name is "ToString" or "GetHashCode" or "Equals")
+            {
+                var constrained = GetTypeToken(call.Receiver!.Type);
+                CallVirtual(il, ReferenceMethod(call.Method), constrained);
+                return Math.Max(stack, call.Type.IsVoid ? 0 : 1);
+            }
             var inner = ToSlot(call.Receiver!.Type.NonNullable);
             var memberRef = call.Method.Name switch
             {

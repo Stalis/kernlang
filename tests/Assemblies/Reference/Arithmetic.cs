@@ -29,7 +29,33 @@ public static class Arithmetic
     // Unsupported signatures for diagnostics verification:
     public static void TakeRef(ref int value) => value++;
     public static T Identity<T>(T value) => value;
+    public static T ConstrainedIdentity<T>(T value) where T : class => value;
+    public static int CompareAny(IComparable a, object b) => a.CompareTo(b);
     public static void TakeSpan(Span<byte> data) { }
+}
+
+public static class StringExtensions
+{
+    public static string Exclaim(this string value) => value + "!";
+}
+
+public readonly struct ReadonlyPoint
+{
+    public readonly int X;
+    public ReadonlyPoint(int x) { X = x; }
+    public int GetX() => X;
+}
+
+public interface IOverloaded
+{
+    string Format(int value);
+    string Format(string value);
+}
+
+public abstract class OverloadedBase
+{
+    public abstract string Render(int value);
+    public abstract string Render(string value);
 }
 
 public interface IGreeter

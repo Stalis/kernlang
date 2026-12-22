@@ -1,6 +1,7 @@
 using System;
 using System.Linq;
 using System.Reflection;
+using Kern;
 
 var box = new Box { state = State.Ready };
 if (typeof(Kern.Exports).Assembly.EntryPoint is not null ||
@@ -73,6 +74,71 @@ var attrs = readMethod.GetCustomAttributes(false).Select(a => a.GetType().FullNa
 if (!attrs.Contains("Kern.Runtime.CompilerServices.ConstAttribute") ||
     !attrs.Contains("System.Runtime.CompilerServices.IsReadOnlyAttribute"))
     return 11;
+
+// Phase 0 tests:
+if (Kern.Exports.inferIdentityInt(42) != 42 || Kern.Exports.inferIdentityStr("hi") != "hi")
+    return 12;
+
+if (Kern.Exports.readReadonlyPoint(new Foreign.ReadonlyPoint(42)) != 42)
+    return 13;
+
+// ExtensionAttribute export check
+var exportsTypeAttrs = typeof(Kern.Exports).GetCustomAttributes(false).Select(a => a.GetType().FullName).ToArray();
+var plusTwoMethod = typeof(Kern.Exports).GetMethod("plusTwo")!;
+var plusTwoAttrs = plusTwoMethod.GetCustomAttributes(false).Select(a => a.GetType().FullName).ToArray();
+if (!exportsTypeAttrs.Contains("System.Runtime.CompilerServices.ExtensionAttribute") ||
+    !plusTwoAttrs.Contains("System.Runtime.CompilerServices.ExtensionAttribute") ||
+    40.plusTwo() != 42)
+    return 14;
+
+// ExtensionAttribute import check
+if (Kern.Exports.callClrExtension("kern") != "kern!")
+    return 15;
+
+// LQ-B08: overloaded CLR interface & abstract base
+Foreign.IOverloaded ovIface = new KernOverloaded();
+if (ovIface.Format(7) != "7" || ovIface.Format("ok") != "s:ok")
+    return 16;
+
+Foreign.OverloadedBase ovBase = new KernOverloadedBase();
+if (ovBase.Render(9) != "9" || ovBase.Render("ok") != "r:ok")
+    return 17;
+
+// LQ-B03: IntPtr & UIntPtr
+if (Kern.Exports.intPtrRoundtrip(42) != 42 || Kern.Exports.uintPtrRoundtrip(99) != 99)
+    return 18;
+
+// LQ-Q04: primitives -> CLR interfaces (boxing)
+if (Kern.Exports.compareIntViaInterface(42, 42) != 0 ||
+    Kern.Exports.compareIntViaInterface(1, 2) >= 0 ||
+    Kern.Exports.compareIntViaClrMethod(42, 42) != 0 ||
+    Kern.Exports.formatIntViaInterface(7) != "007")
+    return 19;
+
+// Nullable<T> object methods
+if (Kern.Exports.nullableToString(null) != "" ||
+    Kern.Exports.nullableToString(42) != "42" ||
+    Kern.Exports.nullableGetHashCode(null) != 0 ||
+    Kern.Exports.nullableGetHashCode(42) != 42.GetHashCode() ||
+    !Kern.Exports.nullableEquals(null, null) ||
+    Kern.Exports.nullableEquals(null, 42) ||
+    !Kern.Exports.nullableEquals(42, 42) ||
+    Kern.Exports.nullableEquals(42, 99))
+    return 20;
+
+// LQ-B01: overloaded constructors & methods on generic TypeSpec
+if (Kern.Exports.testOverloadBox() != "1hii:2s:x")
+    return 21;
+
+// LQ-B04: generic array T[] satisfies class constraint
+if (!Kern.Exports.testGenericArrayClassConstraint())
+    return 22;
+
+// LQ-B05: f32 / i8 / u8 remainder
+if (Math.Abs(Kern.Exports.remF32(5.5f, 2.0f) - 1.5f) > 1e-6f ||
+    Kern.Exports.remI8(10, 3) != 1 ||
+    Kern.Exports.remU8(10, 3) != 1)
+    return 23;
 
 System.Console.WriteLine("C# → Kern → C# passed.");
 return 0;
