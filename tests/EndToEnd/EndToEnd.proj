@@ -2,67 +2,101 @@
   <PropertyGroup>
     <Compiler>$(MSBuildThisFileDirectory)../../src/Kern.Compiler/Kern.Compiler.csproj</Compiler>
     <Scratch>$(MSBuildThisFileDirectory)obj/$([System.Guid]::NewGuid())</Scratch>
+    <ExamplesDir Condition="'$(ExamplesDir)' == ''">$(MSBuildThisFileDirectory)../../examples/</ExamplesDir>
   </PropertyGroup>
   <ItemGroup>
-    <TestCase Include="hello">
+    <TestCase Include="23_phase3_closures">
+      <Expected>1;1;1;42</Expected>
+    </TestCase>
+    <TestCase Include="24_phase3_loop_captures">
+      <Expected>0;1;2</Expected>
+    </TestCase>
+    <TestCase Include="30_phase3">
+      <Expected>42;1;43;10;cleanup;7;8</Expected>
+    </TestCase>
+    <TestCase Include="29_phase2">
+      <Expected>2;1;12;94;3;42;receiver;index;7;7;15;21.00;3;6;18446744073709551615;2;yes;pattern;3;3;18446744073709551615;44</Expected>
+    </TestCase>
+    <TestCase Include="00_hello">
       <Expected>Hello, World!</Expected>
     </TestCase>
-    <TestCase Include="changed">
+    <TestCase Include="01_changed">
       <Expected>Different &quot;output&quot;;!;2147483648;25</Expected>
     </TestCase>
-    <TestCase Include="variables">
+    <TestCase Include="02_variables">
       <Expected>14;1;12;-2;-9223372036854775808;from local;!;5;55</Expected>
     </TestCase>
-    <TestCase Include="interop">
+    <TestCase Include="27_interop">
       <Expected>Hello, CLR!;42;42;-2147483648;True;2147483648</Expected>
     </TestCase>
-    <TestCase Include="instances">
+    <TestCase Include="13_instances">
       <Expected>LANG;True;2A;42;True;shadow</Expected>
     </TestCase>
-    <TestCase Include="chains">
+    <TestCase Include="14_chains">
       <Expected>KERN;2a;False;7;3;left-right</Expected>
     </TestCase>
-    <TestCase Include="classes">
+    <TestCase Include="09_classes">
       <Expected>before;ctor;Empty;Greeter;ctor;Empty;Empty;user Program</Expected>
     </TestCase>
-    <TestCase Include="fields">
+    <TestCase Include="10_fields">
       <Expected>22;63;22;KERN;changed;kern;0</Expected>
     </TestCase>
-    <TestCase Include="protected">
+    <TestCase Include="18_protected">
       <Expected>base;child;grandchild;43;41;88</Expected>
     </TestCase>
-    <TestCase Include="constructors">
+    <TestCase Include="11_constructors">
       <Expected>base;kern:6!;7</Expected>
     </TestCase>
-    <TestCase Include="methods">
+    <TestCase Include="12_methods">
       <Expected>42;42;48;7;3</Expected>
     </TestCase>
-    <TestCase Include="functions">
+    <TestCase Include="06_functions">
       <Expected>left;right;43;discarded;2A;42;42</Expected>
     </TestCase>
-    <TestCase Include="operators">
+    <TestCase Include="04_operators">
       <Expected>True;False;True;True;True;True;False;True;True;left;False;True;and;True;or;True;False;False;True;True</Expected>
     </TestCase>
-    <TestCase Include="control-flow">
+    <TestCase Include="05_control_flow">
       <Expected>120;1;negative;zero;positive;12;22;4;7;8;9</Expected>
     </TestCase>
-    <TestCase Include="defer">
+    <TestCase Include="20_defer">
       <Expected>inner;changed;returned;10;tick;1;2;4;done</Expected>
     </TestCase>
-    <TestCase Include="value-types">
+    <TestCase Include="15_value_types">
       <Expected>3;11;11;12;11;23;3;0;32;32;32;51;True;True;True</Expected>
     </TestCase>
-    <TestCase Include="arrays">
+    <TestCase Include="08_arrays">
       <Expected>0;3;0;index;value;42;7;7;9;Kern;True;True;13;True;6;3;7</Expected>
     </TestCase>
-    <TestCase Include="interfaces">
+    <TestCase Include="16_interfaces">
       <Expected>2;3;12;7;10;5;7;5;5;40</Expected>
     </TestCase>
-    <TestCase Include="virtual-methods">
+    <TestCase Include="17_virtual_methods">
       <Expected>31;32;90;43;24;65;26;27</Expected>
     </TestCase>
-    <TestCase Include="clr-properties">
+    <TestCase Include="28_clr_properties">
       <Expected>6;K;r;n;True;True;42;2A;True;17</Expected>
+    </TestCase>
+    <TestCase Include="19_nullability">
+      <Expected>True;False;empty;0;False;Kern;4;True;4;True;False;0;99;True;7;True;7;42;ok;123</Expected>
+    </TestCase>
+    <TestCase Include="03_numbers">
+      <Expected>-128;255;-32768;65535;42;4294967295;-9223372036854775808;18446744073709551615;1.5;2.25;42;42;5;True;True;5;True</Expected>
+    </TestCase>
+    <TestCase Include="21_generics">
+      <Expected>3;42;42;42;kern;7;ok;77;9;hi;ref;11;55</Expected>
+    </TestCase>
+    <TestCase Include="07_overloads">
+      <Expected>i32;i64;string;instance;int;str;KERN;abab</Expected>
+    </TestCase>
+    <TestCase Include="22_delegates">
+      <Expected>42;10;42;12;notified</Expected>
+    </TestCase>
+    <TestCase Include="25_refs">
+      <Expected>20;10;99;42;77;1;2</Expected>
+    </TestCase>
+    <TestCase Include="26_constness">
+      <Expected>42;5;42</Expected>
     </TestCase>
     <RejectCase Include="invalid">
       <Source>this is not valid Kern source @?!</Source>
@@ -90,7 +124,7 @@
     </RejectCase>
     <RejectCase Include="unsupported-type">
       <Source>fn main() { var x: System.Decimal = 1 }</Source>
-      <Expected>1:20: Unknown or unsupported type 'System.Decimal'.</Expected>
+      <Expected>1:17: Variable 'x' requires System.Decimal, found Int64.</Expected>
     </RejectCase>
     <RejectCase Include="unknown-clr-type">
       <Source>fn main() { System.Missing.Method() }</Source>
@@ -109,7 +143,7 @@
       <Expected>1:28: Numeric literal '2147483648' is out of range for Int32.</Expected>
     </RejectCase>
     <RejectCase Include="instance-overload">
-      <Source>fn main() { var text = &quot;x&quot; text.Substring(1) }</Source>
+      <Source>fn main() { var text = &quot;x&quot; text.Substring(&quot;bad&quot;) }</Source>
       <Expected>1:28: No supported instance .NET overload for 'System.String.Substring' matches the argument types.</Expected>
     </RejectCase>
     <RejectCase Include="static-on-instance">
@@ -133,32 +167,32 @@
       <Expected>1:17: Constructor for 'Item' takes no arguments.</Expected>
     </RejectCase>
     <RejectCase Include="missing-constructor-argument">
-      <Source>fn main() { new Item() } class Item { init(n: Int32) {} }</Source>
+      <Source>fn main() { new Item() } class Item { internal Item(n: Int32) {} }</Source>
       <Expected>1:17: Constructor for 'Item' expects 1 argument(s), got 0.</Expected>
     </RejectCase>
     <RejectCase Include="constructor-argument-type">
-      <Source>fn main() { new Item(&quot;bad&quot;) } class Item { init(n: Int32) {} }</Source>
+      <Source>fn main() { new Item(&quot;bad&quot;) } class Item { internal Item(n: Int32) {} }</Source>
       <Expected>1:22: Argument 'n' requires Int32, found String.</Expected>
     </RejectCase>
     <RejectCase Include="duplicate-constructor-parameter">
-      <Source>fn main() {} class Item { init(x: Int32, x: String) {} }</Source>
-      <Expected>1:42: Duplicate parameter 'x'.</Expected>
+      <Source>fn main() {} class Item { internal Item(x: Int32, x: String) {} }</Source>
+      <Expected>1:51: Duplicate parameter 'x'.</Expected>
     </RejectCase>
     <RejectCase Include="constructor-parameter-assignment">
-      <Source>fn main() {} class A { init(x: Int32) { x = 1 } }</Source>
-      <Expected>1:41: Cannot assign to parameter 'x'.</Expected>
+      <Source>fn main() {} class A { internal A(x: Int32) { x = 1 } }</Source>
+      <Expected>1:47: Cannot assign to parameter 'x'.</Expected>
     </RejectCase>
     <RejectCase Include="missing-base-arguments">
-      <Source>fn main() {} class A { init(x: Int32) {} } class B: A {}</Source>
-      <Expected>1:50: Constructor for 'A' expects 1 argument(s), got 0.</Expected>
+      <Source>fn main() {} class A { internal A(x: Int32) {} } class B: A {}</Source>
+      <Expected>1:56: Constructor for 'A' expects 1 argument(s), got 0.</Expected>
     </RejectCase>
     <RejectCase Include="self-before-base">
-      <Source>fn main() {} class A { init(x: Int32) {} } class B: A { init(): base(self.x) {} }</Source>
-      <Expected>1:70: 'self' is not available in base constructor arguments.</Expected>
+      <Source>fn main() {} class A { internal A(x: Int32) {} } class B: A { internal B(): base(self.x) {} }</Source>
+      <Expected>1:82: 'self' is not available in base constructor arguments.</Expected>
     </RejectCase>
     <RejectCase Include="base-without-parent">
-      <Source>fn main() {} class A { init(): base() {} }</Source>
-      <Expected>1:32: 'base' requires a base class.</Expected>
+      <Source>fn main() {} class A { internal A(): base() {} }</Source>
+      <Expected>1:38: 'base' requires a base class.</Expected>
     </RejectCase>
     <RejectCase Include="duplicate-class">
       <Source>fn main() {} class Item {} class Item {}</Source>
@@ -197,12 +231,12 @@
       <Expected>1:31: Field 'A.count' is protected.</Expected>
     </RejectCase>
     <RejectCase Include="protected-base-receiver">
-      <Source>fn main() {} class A { protected x: Int32 } class B: A { init() { var a: A = self print(a.x) } }</Source>
-      <Expected>1:91: Protected field 'A.x' requires a receiver of type 'B' or a subclass.</Expected>
+      <Source>fn main() {} class A { protected x: Int32 } class B: A { internal B() { var a: A = self print(a.x) } }</Source>
+      <Expected>1:97: Protected field 'A.x' requires a receiver of type 'B' or a subclass.</Expected>
     </RejectCase>
     <RejectCase Include="private-inherited">
-      <Source>fn main() {} class A { x: Int32 } class B: A { init() { self.x = 1 } }</Source>
-      <Expected>1:62: Field 'A.x' is private.</Expected>
+      <Source>fn main() {} class A { x: Int32 } class B: A { internal B() { self.x = 1 } }</Source>
+      <Expected>1:68: Field 'A.x' is private.</Expected>
     </RejectCase>
     <RejectCase Include="unknown-base">
       <Source>fn main() {} class A: Missing {}</Source>
@@ -384,15 +418,115 @@
       <Source>fn main() { var a: Int32[] = new i64[1] }</Source>
       <Expected>1:17: Variable 'a' requires Int32[], found Int64[].</Expected>
     </RejectCase>
+    <RejectCase Include="null-infer">
+      <Source>fn main() { var x = null }</Source>
+      <Expected>1:21: Cannot infer type of 'null'; specify a nullable type.</Expected>
+    </RejectCase>
+    <RejectCase Include="null-to-nonnull">
+      <Source>fn main() { var x: string = null }</Source>
+      <Expected>1:29: Cannot assign 'null' to non-nullable type 'String'.</Expected>
+    </RejectCase>
+    <RejectCase Include="member-on-nullable">
+      <Source>fn main() { var s: string? = null print(s.Length) }</Source>
+      <Expected>1:43: Cannot access member 'Length' on nullable type 'String?'.</Expected>
+    </RejectCase>
+    <RejectCase Include="nullable-to-nonnull">
+      <Source>fn main() { var s: string? = null var t: string = s }</Source>
+      <Expected>1:39: Variable 't' requires String, found String?.</Expected>
+    </RejectCase>
+    <RejectCase Include="compare-nonnull-null">
+      <Source>fn main() { var s: string = &quot;a&quot; if s == null {} }</Source>
+      <Expected>1:38: Cannot compare non-nullable type 'String' with 'null'.</Expected>
+    </RejectCase>
+    <RejectCase Include="i8-overflow">
+      <Source>fn main() { var x: i8 = 128 }</Source>
+      <Expected>1:25: Numeric literal '128' is out of range for SByte.</Expected>
+    </RejectCase>
+    <RejectCase Include="u8-negative">
+      <Source>fn main() { var x: u8 = -1 }</Source>
+      <Expected>1:25: Numeric literal '-1' is out of range for Byte.</Expected>
+    </RejectCase>
+    <RejectCase Include="u8-overflow">
+      <Source>fn main() { var x: u8 = 256 }</Source>
+      <Expected>1:25: Numeric literal '256' is out of range for Byte.</Expected>
+    </RejectCase>
+    <RejectCase Include="u32-negation">
+      <Source>fn main() { var x: u32 = 1 print(-x) }</Source>
+      <Expected>1:34: Operator '-' cannot be applied to unsigned type UInt32.</Expected>
+    </RejectCase>
+    <RejectCase Include="f32-overflow">
+      <Source>fn main() { var x: f32 = 1.0e39 }</Source>
+      <Expected>1:26: Numeric literal '1.0e39' is out of range for Single.</Expected>
+    </RejectCase>
+    <RejectCase Include="mixed-i32-i64">
+      <Source>fn main() { var a: i32 = 1 var b: i64 = 2 print(a + b) }</Source>
+      <Expected>1:51: Operator '+' requires two numbers of the same type.</Expected>
+    </RejectCase>
+    <RejectCase Include="invalid-cast">
+      <Source>fn main() { var x = &quot;a&quot; as i32 }</Source>
+      <Expected>1:25: Cannot convert 'String' to 'Int32'.</Expected>
+    </RejectCase>
+    <RejectCase Include="unsupported-generic-type">
+      <Source>fn main() { var x: System.Collections.Generic.List = null }</Source>
+      <Expected>1:20: Unknown or unsupported type 'System.Collections.Generic.List'.</Expected>
+    </RejectCase>
+    <RejectCase Include="generic-class-constraint">
+      <Source>class R&lt;T&gt; where T: class {} fn main() { var r = new R&lt;i32&gt;() }</Source>
+      <Expected>1:56: Type argument 'Int32' does not satisfy 'class' constraint for type parameter 'T'.</Expected>
+    </RejectCase>
+    <RejectCase Include="generic-struct-constraint">
+      <Source>class V&lt;T&gt; where T: struct {} fn main() { var v = new V&lt;string&gt;() }</Source>
+      <Expected>1:57: Type argument 'String' does not satisfy 'struct' constraint for type parameter 'T'.</Expected>
+    </RejectCase>
+    <RejectCase Include="delegate-signature-mismatch">
+      <Source>fn f(x: string): i32 { return 1 } fn main() { var d: (i32) -&gt; i32 = f }</Source>
+      <Expected>1:69: Method 'f' signature does not match delegate 'System.Func&lt;Int32, Int32&gt;'.</Expected>
+    </RejectCase>
+    <RejectCase Include="return-ref-local">
+      <Source>fn bad(): ref i32 { var x: i32 = 1 return ref x } fn main() {}</Source>
+      <Expected>1:43: Cannot return a reference to local variable or local state.</Expected>
+    </RejectCase>
+    <RejectCase Include="ref-struct-in-class">
+      <Source>ref struct S {} class C { s: S } fn main() {}</Source>
+      <Expected>1:30: Ref or byref-like type 'S' is not allowed in this position.</Expected>
+    </RejectCase>
+    <RejectCase Include="box-ref-struct">
+      <Source>ref struct S {} fn main() { var s = new S() var o = s as object }</Source>
+      <Expected>1:55: Byref-like type 'S' cannot be boxed.</Expected>
+    </RejectCase>
+    <RejectCase Include="const-nested-write">
+      <Source>class Child { public v: i32 } class Parent { public c: Child const fn bad() { self.c.v = 1 } } fn main() {}</Source>
+      <Expected>1:86: Cannot mutate field 'self' through const access path 'const Child'.</Expected>
+    </RejectCase>
+    <RejectCase Include="const-alias-write">
+      <Source>class Child { public v: i32 } class Parent { public c: Child const fn bad() { var a = self.c a.v = 1 } } fn main() {}</Source>
+      <Expected>1:96: Cannot mutate field 'a' through const access path 'const Child'.</Expected>
+    </RejectCase>
+    <RejectCase Include="const-nonconst-call">
+      <Source>class Child { public fn m() {} } class Parent { public c: Child const fn bad() { self.c.m() } } fn main() {}</Source>
+      <Expected>1:89: Cannot call non-const method 'Child.m' on const receiver 'const Child'.</Expected>
+    </RejectCase>
+    <RejectCase Include="const-override-weaken">
+      <Source>class A { public virtual const fn f() {} } class B: A { public override fn f() {} } fn main() {}</Source>
+      <Expected>1:76: Override 'B.f' cannot weaken const contract of 'A.f'.</Expected>
+    </RejectCase>
   </ItemGroup>
   <Target Name="Test">
+    <CallTarget Targets="ValidateExamples" />
     <Exec Command="dotnet build &quot;$(Compiler)&quot; --output &quot;$(Scratch)/compiler&quot;" />
     <MakeDir Directories="$(Scratch)" />
     <CallTarget Targets="RunCase;RejectSource;TestAssemblies" />
     <RemoveDir Directories="$(Scratch)" />
   </Target>
+  <Target Name="ValidateExamples">
+    <ItemGroup>
+      <UncoveredExample Include="$(ExamplesDir)**/*.kern" Exclude="@(TestCase->'$(ExamplesDir)%(Identity).kern')" />
+    </ItemGroup>
+    <Error Condition="'@(UncoveredExample)' != ''" Text="Examples without test cases: @(UncoveredExample, ', ')" />
+    <Error Condition="!Exists('$(ExamplesDir)%(TestCase.Identity).kern')" Text="Example not found for test case '%(TestCase.Identity)'." />
+  </Target>
   <Target Name="RunCase" Inputs="%(TestCase.Identity)" Outputs="$(Scratch)/%(TestCase.Identity).dll">
-    <Exec Command="dotnet &quot;$(Scratch)/compiler/Kern.Compiler.dll&quot; build &quot;$(MSBuildThisFileDirectory)%(TestCase.Identity).kern&quot; --output &quot;$(Scratch)&quot;" />
+    <Exec Command="dotnet &quot;$(Scratch)/compiler/Kern.Compiler.dll&quot; build &quot;$(ExamplesDir)%(TestCase.Identity).kern&quot; --output &quot;$(Scratch)&quot;" />
     <Exec Command="dotnet &quot;$(Scratch)/%(TestCase.Identity).dll&quot;" ConsoleToMSBuild="true">
       <Output TaskParameter="ConsoleOutput" PropertyName="Actual" />
     </Exec>
@@ -418,13 +552,86 @@
       <KernAssembly>$(Interop)/Exports.dll</KernAssembly>
       <Compile>dotnet &quot;$(Scratch)/compiler/Kern.Compiler.dll&quot; build</Compile>
       <ExpectedNoMain>Expected an entry point 'fn main()'.</ExpectedNoMain>
-      <ExpectedUnreferenced>2:19: Unknown variable 'Foreign'.</ExpectedUnreferenced>
+      <ExpectedUnreferenced>1:1: Unknown module or namespace 'Foreign'.</ExpectedUnreferenced>
       <ExpectedDuplicate>Conflicting assembly references for 'ForeignApi': '$(ForeignAssembly)' and '$(ForeignAssembly)'.</ExpectedDuplicate>
     </PropertyGroup>
     <Exec Command="dotnet build &quot;$(AssemblyCases)/Reference/Reference.csproj&quot; --output &quot;$(Interop)&quot;" />
-    <Exec Command="$(Compile) &quot;$(AssemblyCases)/Exports.kern&quot; --output &quot;$(Interop)&quot; --library --reference &quot;$(ForeignAssembly)&quot;" />
+    <Exec Command="$(Compile) &quot;$(AssemblyCases)/Exports.kern&quot; --output &quot;$(Interop)&quot; --library --reference &quot;$(ForeignAssembly)&quot;"
+          EnvironmentVariables="KERN_CTOR_MARKER=$(Interop)/ctor-ran.marker" />
+    <Error Condition="Exists('$(Interop)/ctor-ran.marker')" Text="Compilation executed static constructor of referenced assembly!" />
     <Error Condition="Exists('$(Interop)/Exports.runtimeconfig.json')" Text="Library mode wrote a runtimeconfig file." />
     <Exec Command="dotnet run --project &quot;$(AssemblyCases)/Consumer/Consumer.csproj&quot; -p:KernAssembly=&quot;$(KernAssembly)&quot; -p:ForeignAssembly=&quot;$(ForeignAssembly)&quot;" />
+    <!-- Verify unsupported CLR signatures and unannotated legacy nullable return produce clear diagnostics. -->
+    <WriteLinesToFile File="$(Interop)/ref-call.kern" Lines="fn main() { var x: i32 = 1 Foreign.Arithmetic.TakeRef(x) }" Overwrite="true" />
+    <Exec Command="$(Compile) &quot;$(Interop)/ref-call.kern&quot; --output &quot;$(Interop)/rejected&quot; --reference &quot;$(ForeignAssembly)&quot;"
+          IgnoreExitCode="true" IgnoreStandardErrorWarningFormat="true" ConsoleToMSBuild="true">
+      <Output TaskParameter="ExitCode" PropertyName="RefExit" />
+      <Output TaskParameter="ConsoleOutput" PropertyName="RefError" />
+    </Exec>
+    <Error Condition="'$(RefExit)' != '1' Or !$(RefError.Contains('No supported'))"
+           Text="Calling ref parameter without ref did not produce diagnostic: $(RefExit) $(RefError)" />
+    <WriteLinesToFile File="$(Interop)/generic-call.kern" Lines="fn main() { print(Foreign.Arithmetic.Identity(1)) }" Overwrite="true" />
+    <Exec Command="$(Compile) &quot;$(Interop)/generic-call.kern&quot; --output &quot;$(Interop)/generic-ok&quot; --reference &quot;$(ForeignAssembly)&quot;" />
+    <Exec Command="dotnet &quot;$(Interop)/generic-ok/generic-call.dll&quot;" ConsoleToMSBuild="true">
+      <Output TaskParameter="ConsoleOutput" PropertyName="GenOkOut" />
+    </Exec>
+    <Error Condition="'$(GenOkOut)' != '1'" Text="Generic inference produced wrong output: $(GenOkOut)" />
+    <WriteLinesToFile File="$(Interop)/generic-uninferable.kern" Lines="fn main() { System.Array.Empty() }" Overwrite="true" />
+    <Exec Command="$(Compile) &quot;$(Interop)/generic-uninferable.kern&quot; --output &quot;$(Interop)/rejected&quot; --reference &quot;$(ForeignAssembly)&quot;"
+          IgnoreExitCode="true" IgnoreStandardErrorWarningFormat="true" ConsoleToMSBuild="true">
+      <Output TaskParameter="ExitCode" PropertyName="GenExit" />
+      <Output TaskParameter="ConsoleOutput" PropertyName="GenError" />
+    </Exec>
+    <Error Condition="'$(GenExit)' != '1' Or !$(GenError.Contains('generic'))"
+           Text="Uninferable generic call did not produce diagnostic: $(GenExit) $(GenError)" />
+    <WriteLinesToFile File="$(Interop)/generic-constraint.kern" Lines="fn main() { Foreign.Arithmetic.ConstrainedIdentity(1) }" Overwrite="true" />
+    <Exec Command="$(Compile) &quot;$(Interop)/generic-constraint.kern&quot; --output &quot;$(Interop)/rejected&quot; --reference &quot;$(ForeignAssembly)&quot;"
+          IgnoreExitCode="true" IgnoreStandardErrorWarningFormat="true" ConsoleToMSBuild="true">
+      <Output TaskParameter="ExitCode" PropertyName="GenConstExit" />
+      <Output TaskParameter="ConsoleOutput" PropertyName="GenConstError" />
+    </Exec>
+    <Error Condition="'$(GenConstExit)' != '1' Or !$(GenConstError.Contains('class'))"
+           Text="Generic CLR constraint violation did not produce diagnostic: $(GenConstExit) $(GenConstError)" />
+    <WriteLinesToFile File="$(Interop)/missing-ov-base.kern" Lines="fn main() {} class BadBase: Foreign.OverloadedBase { public override fn Render(value: i32): string { return &quot;x&quot; } }" Overwrite="true" />
+    <Exec Command="$(Compile) &quot;$(Interop)/missing-ov-base.kern&quot; --output &quot;$(Interop)/rejected&quot; --reference &quot;$(ForeignAssembly)&quot;"
+          IgnoreExitCode="true" IgnoreStandardErrorWarningFormat="true" ConsoleToMSBuild="true">
+      <Output TaskParameter="ExitCode" PropertyName="OvBaseExit" />
+      <Output TaskParameter="ConsoleOutput" PropertyName="OvBaseError" />
+    </Exec>
+    <Error Condition="'$(OvBaseExit)' != '1' Or !$(OvBaseError.Contains('Render'))"
+           Text="Missing overloaded abstract CLR override did not produce diagnostic: $(OvBaseExit) $(OvBaseError)" />
+    <WriteLinesToFile File="$(Interop)/missing-ov-iface.kern" Lines="fn main() {} class BadIface: Foreign.IOverloaded { public fn Format(value: i32): string { return &quot;x&quot; } }" Overwrite="true" />
+    <Exec Command="$(Compile) &quot;$(Interop)/missing-ov-iface.kern&quot; --output &quot;$(Interop)/rejected&quot; --reference &quot;$(ForeignAssembly)&quot;"
+          IgnoreExitCode="true" IgnoreStandardErrorWarningFormat="true" ConsoleToMSBuild="true">
+      <Output TaskParameter="ExitCode" PropertyName="OvIfaceExit" />
+      <Output TaskParameter="ConsoleOutput" PropertyName="OvIfaceError" />
+    </Exec>
+    <Error Condition="'$(OvIfaceExit)' != '1' Or !$(OvIfaceError.Contains('Format'))"
+           Text="Missing overloaded CLR interface method did not produce diagnostic: $(OvIfaceExit) $(OvIfaceError)" />
+    <WriteLinesToFile File="$(Interop)/bad-version.kern" Lines="fn main() {}" Overwrite="true" />
+    <Exec Command="$(Compile) &quot;$(Interop)/bad-version.kern&quot; --output &quot;$(Interop)/rejected&quot; --assembly-version not-a-version"
+          IgnoreExitCode="true" IgnoreStandardErrorWarningFormat="true" ConsoleToMSBuild="true">
+      <Output TaskParameter="ExitCode" PropertyName="BadVerExit" />
+      <Output TaskParameter="ConsoleOutput" PropertyName="BadVerError" />
+    </Exec>
+    <Error Condition="'$(BadVerExit)' != '1' Or !$(BadVerError.Contains('version'))"
+           Text="Invalid assembly version did not produce diagnostic: $(BadVerExit) $(BadVerError)" />
+    <WriteLinesToFile File="$(Interop)/legacy-null.kern" Lines="fn main() { var s: string = Foreign.LegacyApi.Unannotated(&quot;x&quot;) }" Overwrite="true" />
+    <Exec Command="$(Compile) &quot;$(Interop)/legacy-null.kern&quot; --output &quot;$(Interop)/rejected&quot; --reference &quot;$(ForeignAssembly)&quot;"
+          IgnoreExitCode="true" IgnoreStandardErrorWarningFormat="true" ConsoleToMSBuild="true">
+      <Output TaskParameter="ExitCode" PropertyName="LegacyExit" />
+      <Output TaskParameter="ConsoleOutput" PropertyName="LegacyError" />
+    </Exec>
+    <Error Condition="'$(LegacyExit)' != '1' Or !$(LegacyError.Contains('String?'))"
+           Text="Unannotated CLR return was not treated as nullable: $(LegacyExit) $(LegacyError)" />
+    <WriteLinesToFile File="$(Interop)/span-call.kern" Lines="fn main() { Foreign.Arithmetic.TakeSpan(new u8[0]) }" Overwrite="true" />
+    <Exec Command="$(Compile) &quot;$(Interop)/span-call.kern&quot; --output &quot;$(Interop)/rejected&quot; --reference &quot;$(ForeignAssembly)&quot;"
+          IgnoreExitCode="true" IgnoreStandardErrorWarningFormat="true" ConsoleToMSBuild="true">
+      <Output TaskParameter="ExitCode" PropertyName="SpanExit" />
+      <Output TaskParameter="ConsoleOutput" PropertyName="SpanError" />
+    </Exec>
+    <Error Condition="'$(SpanExit)' != '1' Or (!$(SpanError.Contains('byref-like')) And !$(SpanError.Contains('No supported')))"
+           Text="Unsupported Span signature did not produce diagnostic: $(SpanExit) $(SpanError)" />
     <Exec Command="$(Compile) &quot;$(AssemblyCases)/Exports.kern&quot; --output &quot;$(Interop)/rejected&quot; --reference &quot;$(ForeignAssembly)&quot;"
           IgnoreExitCode="true" IgnoreStandardErrorWarningFormat="true" ConsoleToMSBuild="true">
       <Output TaskParameter="ExitCode" PropertyName="NoMainExit" />

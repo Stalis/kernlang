@@ -1,0 +1,63 @@
+class Base {
+    public id: i32
+    internal Base(id: i32) { self.id = id }
+}
+
+class Child: Base {
+    public label: string
+    internal Child(id: i32, label: string): base(id) { self.label = label }
+}
+
+fn describe(text: string?): string {
+    if text != null {
+        return text
+    }
+    return "empty"
+}
+
+fn lengthOrZero(text: string?): i32 {
+    if text == null {
+        return 0
+    }
+    return text.Length
+}
+
+fn main() {
+    var s: string? = null
+    print(s == null)
+    print(s != null)
+    print(describe(s))
+    print(lengthOrZero(s))
+
+    s = "Kern"
+    print(s == null)
+    print(describe(s))
+    print(lengthOrZero(s))
+    print(s != null && s.Length == 4)
+
+    var forced: string = s as string
+    print(forced.Length)
+
+    var n: i32? = null
+    print(n == null)
+    print(n.HasValue)
+    print(n.GetValueOrDefault())
+    print(n.GetValueOrDefault(99))
+    n = 7
+    print(n.HasValue)
+    print(n.Value)
+    print(n == (7 as i32?))
+    if n != null {
+        var unwrapped: i32 = n
+        print(unwrapped)
+    }
+
+    var b: Base = new Child(42, "ok")
+    var c: Child = b as Child
+    print(c.id)
+    print(c.label)
+
+    var boxed: object = 123 as i32
+    var unboxed: i32 = boxed as i32
+    print(unboxed)
+}

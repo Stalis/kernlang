@@ -8,7 +8,7 @@ import zipfile
 from xml.sax.saxutils import escape
 
 feed = Path(sys.argv[1]).resolve()
-sdk = "Kern.Sdk/" + os.environ.get("KERN_VERSION", "0.1.5")
+sdk = "Kern.Sdk/" + os.environ.get("KERN_VERSION", "0.2.0")
 with tempfile.TemporaryDirectory(prefix="kern references ") as tmp:
     root = Path(tmp).resolve()
     local = root / "feed"
@@ -45,7 +45,7 @@ with tempfile.TemporaryDirectory(prefix="kern references ") as tmp:
 
     # Both host languages consume a Kern library through ProjectReference.
     klib = kern_project("Klib/Klib.kernproj")
-    write("Klib/lib.kern", 'fn answer(): Int32 { return 42 }')
+    write("Klib/lib.kern", 'public fn answer(): Int32 { return 42 }')
     csproj = write("CsUse/CsUse.csproj", '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net8.0</TargetFramework></PropertyGroup><ItemGroup><ProjectReference Include="../Klib/Klib.kernproj" /></ItemGroup></Project>')
     write("CsUse/Program.cs", 'System.Console.WriteLine(Kern.Klib.answer());')
     assert dotnet("run", "--project", csproj).strip().endswith("42")
@@ -81,7 +81,7 @@ with tempfile.TemporaryDirectory(prefix="kern references ") as tmp:
     assert (root / "PackageApp/bin/Debug/net8.0/Pkg.dll").exists()
     assert (root / "PackageApp/bin/Debug/net8.0/Leaf.dll").exists()
     kern_project("PackLib/PackLib.kernproj", '<PackageReference Include="Test.Package" Version="1.0.0" />')
-    write("PackLib/lib.kern", 'fn answer(): Int32 { return Pkg.Api.Value() }')
+    write("PackLib/lib.kern", 'public fn answer(): Int32 { return Pkg.Api.Value() }')
     csconsumer = write("CsPackage/CsPackage.csproj", '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net8.0</TargetFramework></PropertyGroup><ItemGroup><ProjectReference Include="../PackLib/PackLib.kernproj" /></ItemGroup></Project>')
     write("CsPackage/Program.cs", 'System.Console.WriteLine(Kern.PackLib.answer());')
     assert dotnet("run", "--project", csconsumer).strip().endswith("42")
@@ -94,7 +94,7 @@ with tempfile.TemporaryDirectory(prefix="kern references ") as tmp:
     missing_project = kern_project("MissingProject/MissingProject.kernproj", '<ProjectReference Include="../no-such-project.csproj" />', "Exe")
     write("MissingProject/main.kern", 'fn main() { print(Missing.Api.Value()) }')
     assert "no-such-project.csproj" in dotnet("build", missing_project, ok=False)
-    write("PackageApp/main.kern", 'fn main() { print(System.Guid.NewGuid()) }')
+    write("PackageApp/main.kern", 'fn main() { var x: i32 = 1 System.Array.Empty() }')
     errors = dotnet("build", packaged, ok=False)
-    assert "No supported static .NET overload" in errors, errors
+    assert "generic" in errors.lower() or "No supported" in errors, errors
     print("Project and package reference checks passed.")

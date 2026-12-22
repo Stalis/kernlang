@@ -15,7 +15,7 @@ class Other: Read {
 class Holder { public item: Read }
 struct Count: Read, Add {
     public value: i64
-    init(value: i64) { self.value = value }
+    internal Count(value: i64) { self.value = value }
     public fn get(): i64 { return self.value }
     public fn add(delta: i64): i64 {
         self.value = self.value + delta

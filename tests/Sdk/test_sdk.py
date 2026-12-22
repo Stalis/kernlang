@@ -7,7 +7,7 @@ import tempfile
 import xml.sax.saxutils
 
 feed = str(Path(sys.argv[1]).resolve())
-sdk = "Kern.Sdk/" + os.environ.get("KERN_VERSION", "0.1.5")
+sdk = "Kern.Sdk/" + os.environ.get("KERN_VERSION", "0.2.0")
 with tempfile.TemporaryDirectory(prefix="kern sdk ") as temporary:
     root = Path(temporary)
     env = os.environ.copy()
@@ -33,6 +33,7 @@ with tempfile.TemporaryDirectory(prefix="kern sdk ") as temporary:
     dotnet("build", str(project))
     assembly = root / "bin/Debug/net8.0/Demo.dll"
     assert assembly.exists()
+    assert assembly.with_suffix(".pdb").exists()
     assert dotnet(str(assembly)).strip() == "42"
     assert dotnet("run", "--project", str(project)).strip().endswith("42")
     other.write_text('fn answer(): i64 { return absent }')
@@ -49,9 +50,15 @@ with tempfile.TemporaryDirectory(prefix="kern sdk ") as temporary:
     assert dotnet(str(assembly)).strip() == "43"
     dotnet("clean", str(project))
     assert not assembly.exists()
-    project.write_text('<Project Sdk="' + sdk + '"><PropertyGroup><OutputType>Library</OutputType></PropertyGroup></Project>')
+    assert not assembly.with_suffix(".pdb").exists()
+    project.write_text('<Project Sdk="' + sdk + '"><PropertyGroup><OutputType>Library</OutputType><Version>2.3.4-beta</Version></PropertyGroup></Project>')
     (root / "main.kern").unlink()
     dotnet("build", str(project))
     assert (root / "bin/Debug/net8.0/App.dll").exists()
+    assert (root / "bin/Debug/net8.0/App.pdb").exists()
     assert not (root / "bin/Debug/net8.0/App.runtimeconfig.json").exists()
+    ver_check = root / "VerCheck.csproj"
+    ver_check.write_text('<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net8.0</TargetFramework></PropertyGroup></Project>')
+    (root / "Program.cs").write_text('System.Console.WriteLine(System.Reflection.AssemblyName.GetAssemblyName(@"' + str(root / "bin/Debug/net8.0/App.dll") + '").Version);')
+    assert dotnet("run", "--project", str(ver_check)).strip().endswith("2.3.4.0")
 print("SDK checks passed.")

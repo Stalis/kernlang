@@ -50,4 +50,17 @@ internal sealed class AssemblyReferences : IDisposable
     }
 
     public void Dispose() => context.Dispose();
+
+    public static CompilationException DescribeLoadError(Exception error, string context, SourcePosition? position = null)
+    {
+        var prefix = position is null ? "" : SourceLocations.Format(position);
+        var message = error switch
+        {
+            FileNotFoundException missing => $"Missing assembly dependency '{missing.FileName ?? error.Message}' required by {context}.",
+            FileLoadException load => $"Failed to load assembly dependency '{load.FileName ?? error.Message}' required by {context}: {load.Message}",
+            TypeLoadException type => $"Failed to load type '{type.TypeName}' required by {context}: {type.Message}",
+            _ => $"Failed to inspect metadata for {context}: {error.Message}",
+        };
+        return new CompilationException(prefix + message);
+    }
 }

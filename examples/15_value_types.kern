@@ -9,7 +9,7 @@ class Holder {
 
 struct Point {
     public x: i64
-    init(value: i64) { self.x = value }
+    internal Point(value: i64) { self.x = value }
     public fn bump(delta: i64): i64 {
         self.x = self.x + delta
         return self.x

@@ -16,7 +16,7 @@ class Account {
     public balance: Int32
     seed: Int32
     public card: Badge
-    init() {
+    internal Account() {
         self.seed = 20
         var alias = self
         self.balance = alias.seed + 2
@@ -28,7 +28,7 @@ class Empty {}
 
 class Badge {
     public label: String
-    init() {
+    internal Badge() {
         self.label = " kern "
     }
 }

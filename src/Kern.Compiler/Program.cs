@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using System.CommandLine;
 using System.Diagnostics;
 using Kern.Compiler;
@@ -15,6 +16,7 @@ static Command CreateCommand(string name, bool run)
     var sourceList = new Option<string?>("--source-list") { Description = "File containing source paths, one per line.", Hidden = true };
     var referenceList = new Option<string?>("--reference-list") { Description = "File containing compile-time reference paths.", Hidden = true };
     var assemblyName = new Option<string?>("--assembly-name") { Description = "Name of the output assembly." };
+    var assemblyVersion = new Option<string?>("--assembly-version") { Description = "Assembly version (e.g., 1.2.3.4)." };
     var output = new Option<string>("--output", "-o")
     {
         Description = "Directory for build output (default: ./bin).",
@@ -31,15 +33,17 @@ static Command CreateCommand(string name, bool run)
     command.Options.Add(sourceList);
     command.Options.Add(referenceList);
     command.Options.Add(assemblyName);
+    command.Options.Add(assemblyVersion);
     command.Options.Add(references);
     if (!run)
         command.Options.Add(library);
-    command.SetAction(result => Compile(result.GetValue(source) ?? [], result.GetValue(sourceList), result.GetValue(assemblyName), result.GetValue(output)!,
+    command.SetAction(result => Compile(result.GetValue(source) ?? [], result.GetValue(sourceList), result.GetValue(assemblyName),
+        result.GetValue(assemblyVersion), result.GetValue(output)!,
         result.GetValue(references) ?? [], result.GetValue(referenceList), !run && result.GetValue(library), run));
     return command;
 }
 
-static int Compile(string[] sources, string? sourceList, string? requestedName, string outputPath, IReadOnlyList<string> references, string? referenceList, bool library, bool run)
+static int Compile(string[] sources, string? sourceList, string? requestedName, string? requestedVersion, string outputPath, IReadOnlyList<string> references, string? referenceList, bool library, bool run)
 {
     string? staging = null;
     try
@@ -52,33 +56,46 @@ static int Compile(string[] sources, string? sourceList, string? requestedName, 
         if (string.IsNullOrWhiteSpace(name) || name is "." or ".." || name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 ||
             name.Contains('/') || name.Contains('\\'))
             throw new ArgumentException("The assembly name must be a valid file name.");
+        Version? parsedVersion = null;
+        if (!string.IsNullOrWhiteSpace(requestedVersion))
+        {
+            var normalized = requestedVersion.Split(['-', '+'], 2)[0];
+            if (!Version.TryParse(normalized, out parsedVersion))
+                throw new ArgumentException($"Invalid assembly version '{requestedVersion}'.");
+            if (parsedVersion.Build < 0 || parsedVersion.Revision < 0)
+                parsedVersion = new Version(parsedVersion.Major, parsedVersion.Minor,
+                    parsedVersion.Build < 0 ? 0 : parsedVersion.Build,
+                    parsedVersion.Revision < 0 ? 0 : parsedVersion.Revision);
+        }
 
         var units = new List<CompilationUnitSyntax>();
+        var documents = new List<KernDebugDocument>();
         foreach (var source in paths)
         {
             if (!File.Exists(source))
                 throw new FileNotFoundException($"Source file not found: {source}");
-            using var reader = new StringReader(File.ReadAllText(source));
-            ITokenStream lexer = new KernLexer(reader);
-            if (paths.Length > 1 || sourceList is not null)
-                lexer = new FileTokenStream(lexer, source);
+            var bytes = File.ReadAllBytes(source);
+            documents.Add(new KernDebugDocument(Path.GetFullPath(source), SHA256.HashData(bytes)));
+            using var input = new StreamReader(new MemoryStream(bytes), detectEncodingFromByteOrderMarks: true);
+            using var reader = new StringReader(input.ReadToEnd());
+            ITokenStream lexer = new FileTokenStream(new KernLexer(reader), source, paths.Length > 1 || sourceList is not null);
             units.Add(new KernParser(lexer).Parse());
         }
-        var syntax = new CompilationUnitSyntax(units.SelectMany(unit => unit.Functions).ToArray(),
-            units.SelectMany(unit => unit.Aggregates).ToArray(), units.SelectMany(unit => unit.Enums).ToArray(),
-            units.SelectMany(unit => unit.Interfaces).ToArray());
         var compileReferences = referenceList is null ? references : File.ReadAllLines(referenceList).Where(path => !string.IsNullOrWhiteSpace(path)).ToArray();
         using var assemblies = compileReferences.Count == 0 ? null : new AssemblyReferences(compileReferences, name, referenceList is not null);
-        var bound = KernBinder.Bind(syntax, library, assemblies?.Assemblies, referenceList is not null);
-        var image = KernIlEmitter.Emit(bound, name);
+        var bound = KernBinder.BindUnits(units, library, assemblies?.Assemblies, referenceList is not null);
+        var image = KernIlEmitter.EmitWithSymbols(bound, name, documents, parsedVersion);
 
         var output = Directory.CreateDirectory(outputPath).FullName;
         staging = Path.Combine(output, ".kern-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(staging);
         var assemblyName = name + ".dll";
         var configName = name + ".runtimeconfig.json";
+        var symbolName = name + ".pdb";
         using (var file = File.Create(Path.Combine(staging, assemblyName)))
-            image.WriteContentTo(file);
+            image.Image.WriteContentTo(file);
+        using (var file = File.Create(Path.Combine(staging, symbolName)))
+            image.Symbols!.WriteContentTo(file);
         if (!library)
             File.WriteAllText(Path.Combine(staging, configName),
                 "{\"runtimeOptions\":{\"tfm\":\"net8.0\",\"framework\":{\"name\":\"Microsoft.NETCore.App\",\"version\":\"8.0.0\"}}}");
@@ -89,20 +106,51 @@ static int Compile(string[] sources, string? sourceList, string? requestedName, 
             var fullPath = Path.GetFullPath(reference);
             var fileName = Path.GetFileName(fullPath);
             if (string.Equals(fileName, assemblyName, StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(fileName, configName, StringComparison.OrdinalIgnoreCase))
+                string.Equals(fileName, configName, StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(fileName, symbolName, StringComparison.OrdinalIgnoreCase))
                 throw new IOException($"Reference '{reference}' conflicts with an output file.");
             if (Path.GetRelativePath(output, fullPath) == fileName)
                 continue;
             File.Copy(fullPath, Path.Combine(staging, fileName));
             copies.Add(fileName);
         }
-        foreach (var copy in copies)
-            File.Move(Path.Combine(staging, copy), Path.Combine(output, copy), overwrite: true);
-        File.Move(Path.Combine(staging, assemblyName), Path.Combine(output, assemblyName), overwrite: true);
-        if (library)
-            File.Delete(Path.Combine(output, configName));
-        else
-            File.Move(Path.Combine(staging, configName), Path.Combine(output, configName), overwrite: true);
+        var publications = copies.Concat([symbolName, assemblyName])
+            .Concat(library ? [] : [configName]).ToArray();
+        var backup = Path.Combine(staging, "previous");
+        Directory.CreateDirectory(backup);
+        var installed = new List<string>();
+        var preserved = new List<string>();
+        try
+        {
+            foreach (var fileName in publications.Append(configName).Distinct(StringComparer.Ordinal))
+            {
+                var destination = Path.Combine(output, fileName);
+                if (!File.Exists(destination))
+                    continue;
+                File.Copy(destination, Path.Combine(backup, fileName), overwrite: false);
+                preserved.Add(fileName);
+            }
+            foreach (var fileName in publications)
+            {
+                File.Move(Path.Combine(staging, fileName), Path.Combine(output, fileName), overwrite: true);
+                installed.Add(fileName);
+            }
+            if (library)
+                File.Delete(Path.Combine(output, configName));
+        }
+        catch (Exception publicationError) when (publicationError is IOException or UnauthorizedAccessException)
+        {
+            foreach (var fileName in installed)
+            {
+                var destination = Path.Combine(output, fileName);
+                var previous = Path.Combine(backup, fileName);
+                if (preserved.Contains(fileName, StringComparer.Ordinal))
+                    File.Copy(previous, destination, overwrite: true);
+                else
+                    File.Delete(destination);
+            }
+            throw;
+        }
 
         if (!run)
             return 0;

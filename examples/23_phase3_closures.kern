@@ -1,0 +1,16 @@
+import System
+fn maker<T>(v: T): () -> T {
+    var value = v
+    return fn() => value
+}
+fn main() {
+    var counter = 0
+    var add: () -> i64 = fn() { counter += 1 return counter }
+    var read = fn() => counter
+    print(add())
+    print(read())
+    var nested = fn(): () -> i64 { return fn() => counter }
+    var next = nested()
+    print(next())
+    print(maker<i64>(42)())
+}

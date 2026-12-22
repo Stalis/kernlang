@@ -1,0 +1,38 @@
+class Child {
+    public value: i32
+    internal Child(value: i32) { self.value = value }
+    public const fn read(): i32 { return self.value }
+    public fn mutate(v: i32) { self.value = v }
+}
+
+class Parent {
+    public child: Child
+    internal Parent(v: i32) { self.child = new Child(v) }
+
+    public const fn inspect(): i32 {
+        var local: i32 = 0
+        local = local + 1
+        var temp = new Child(10)
+        temp.value = 20
+        return self.child.read() + local + temp.value
+    }
+}
+
+struct Counter {
+    public n: i32
+    internal Counter(n: i32) { self.n = n }
+    public const fn get(): i32 { return self.n }
+}
+
+fn readOnly(p: const Parent): i32 {
+    return p.inspect()
+}
+
+fn main() {
+    var p = new Parent(21)
+    print(readOnly(p))
+    var c = new Counter(5)
+    print(c.get())
+    p.child.mutate(42)
+    print(p.child.read())
+}

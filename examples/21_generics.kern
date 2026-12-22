@@ -1,0 +1,79 @@
+import System.Collections.Generic
+
+class Box<T> {
+    public value: T
+    internal Box(value: T) { self.value = value }
+    public fn get(): T { return self.value }
+}
+
+struct Pair<T, U> {
+    public first: T
+    public second: U
+    internal Pair(first: T, second: U) {
+        self.first = first
+        self.second = second
+    }
+}
+
+interface IProducer<T> {
+    fn produce(): T;
+}
+
+class IntProducer: IProducer<i32> {
+    public fn produce(): i32 { return 77 }
+}
+
+class RefBox<T> where T: class {
+    public item: T
+    internal RefBox(item: T) { self.item = item }
+}
+
+class ValBox<T> where T: struct {
+    public item: T
+    internal ValBox(item: T) { self.item = item }
+}
+
+class Creator<T> where T: new {
+    public item: T
+    internal Creator() { self.item = new T() }
+}
+
+class Defaultable {
+    public value: i32
+    public Defaultable() { self.value = 55 }
+}
+
+fn identity<T>(value: T): T { return value }
+
+fn main() {
+    var list = new List<Int32>()
+    list.Add(10)
+    list.Add(20)
+    list.Add(12)
+    print(list.Count)
+    print(list[0] + list[1] + list[2])
+
+    var box = new Box<i32>(42)
+    print(box.get())
+    print(box.value)
+
+    var sbox = new Box<string>("kern")
+    print(sbox.get())
+
+    var pair = new Pair<i32, string>(7, "ok")
+    print(pair.first)
+    print(pair.second)
+
+    var prod: IProducer<i32> = new IntProducer()
+    print(prod.produce())
+
+    print(identity<i32>(9))
+    print(identity("hi"))
+
+    var rbox = new RefBox<string>("ref")
+    print(rbox.item)
+    var vbox = new ValBox<i32>(11)
+    print(vbox.item)
+    var creator = new Creator<Defaultable>()
+    print(creator.item.value)
+}

@@ -1,6 +1,6 @@
 class Caption: Base {
     public rendering: String
-    init(prefix: String, count: Int32, tag: Badge): base(prefix.Trim(), count + 1) {
+    internal Caption(prefix: String, count: Int32, tag: Badge): base(prefix.Trim(), count + 1) {
         self.rendering = String.Concat(self.name, ":", count.ToString("X"), tag.text)
     }
 }
@@ -8,7 +8,7 @@ class Caption: Base {
 class Base {
     protected name: String
     public count: Int32
-    init(name: String, count: Int32) {
+    internal Base(name: String, count: Int32) {
         self.name = name
         self.count = count
         print("base")
@@ -17,7 +17,7 @@ class Base {
 
 class Badge {
     public text: String
-    init(text: String) {
+    internal Badge(text: String) {
         self.text = text
     }
 }

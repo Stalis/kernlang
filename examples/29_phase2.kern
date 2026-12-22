@@ -1,0 +1,65 @@
+import System.Collections.Generic
+import System.Linq
+
+class Counter {
+    public static count: i64 = 1
+    const value: i64 = 2
+
+    static Counter() { Counter.count += 2 }
+    internal Counter() { self.value = self.value + 1 }
+    public fn read(): i64 { return self.value }
+}
+
+enum Flag: u64 { High = 0xffff_ffff_ffff_ffffu }
+
+fn identity<T>(x: T): T {
+    var pass = fn(y: T) => y
+    return pass(x)
+}
+
+fn trace(x: i64): i64 { print(x) return x }
+fn pair(a: i64, b: i64 = 2 + 2): i64 { return a * 10 + b }
+fn count(xs: params i64[]): i64 { return xs.Length }
+fn item(xs: i64[]): i64[] { print("receiver") return xs }
+fn index(): i64 { print("index") return 0 }
+fn fill(x: out i64) { x = 42 }
+
+fn main() {
+    print(pair(b: trace(2), a: trace(1)))
+    print(pair(9))
+    print(count(1, 2, 3))
+    fill(out var n)
+    print(n)
+
+    var items = new i64[1]
+    item(items)[index()] += trace(7)
+    print(items[0])
+
+    var bits: u64 = 0xF0u
+    bits >>= 4
+    print(bits)
+    print(19.99m + 1.01m)
+    const (x, y) = (1, 2)
+    print(x + y)
+
+    var total = 0
+    var limits = 1..=3
+    for i in limits { total += i }
+    print(total)
+    for i in 0xffff_ffff_ffff_ffffu..=0xffff_ffff_ffff_ffffu { print(i) }
+
+    var list = new List<i64>()
+    list.Add(1)
+    list.Add(2)
+    list.Add(3)
+    for i in list.Where(fn(x) => x % 2 == 0) { print(i) }
+    var label = match true { true => "yes", false => "no" }
+    print(label)
+    var boxed: object = "pattern"
+    if boxed is string text { print(text) }
+
+    print(Counter.count)
+    print(new Counter().read())
+    print(Flag.High as u64)
+    print(identity<i64>(44))
+}
