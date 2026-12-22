@@ -1,31 +1,39 @@
 # Kern
 
-Kern — проект языка программирования для .NET. См. [концепцию языка v0.1](docs/language-concept-v0.1.md).
+Kern is a statically typed programming language that compiles directly to .NET 8 assemblies (ECMA-335 IL) with checked integer arithmetic, explicit nullability, `defer`, value/reference types, `ref struct`, `const` methods, generics, and direct CLR interoperability.
 
-## Установка и Hello World
+> **Current state:** Version **`0.1.5`** · Target runtime **`net8.0`** · Documentation snapshot at commit `935e98a` (2026-12-22)
 
-Требуются .NET SDK и среда выполнения .NET 8. Соберите пакет и установите локальный инструмент из корня репозитория:
+## Documentation
 
-```sh
-dotnet pack src/Kern.Compiler -o ./bin/packages
-dotnet tool install --tool-path ./bin/tools --add-source ./bin/packages Kern.Compiler
+Full documentation lives in [`docs/`](docs/README.md):
+
+- **Guides:** [Getting Started](docs/guide/getting-started.md) · [Language Tour](docs/guide/language-tour.md) · [CLR Interop](docs/guide/clr-interop.md)
+- **Language Reference:** [Lexical Structure](docs/reference/lexical-structure.md) · [Grammar](docs/reference/grammar.md) · [Types](docs/reference/types.md) · [Declarations & Modules](docs/reference/declarations-and-modules.md) · [Expressions & Operators](docs/reference/expressions-and-operators.md) · [Statements & Control Flow](docs/reference/statements-and-control-flow.md) · [Semantics & Interop](docs/reference/semantics-and-interop.md) · [Limitations & Quirks](docs/reference/limitations-and-quirks.md)
+- **Tooling:** [CLI (`kern`)](docs/tooling/cli.md) · [SDK & MSBuild (`Kern.Sdk`)](docs/tooling/sdk-and-msbuild.md) · [Testing](docs/tooling/testing.md) · [CI & Releases](docs/tooling/ci-and-releases.md)
+- **Compiler Internals:** [Architecture](docs/internals/architecture.md) · [Binder & Type Checking](docs/internals/binder-and-type-checking.md) · [IL Emission](docs/internals/il-emission.md)
+
+## Quick Start
+
+### With the `kern` CLI
+
+```kern
+fn main() {
+    print("Hello, World!")
+}
 ```
 
-Добавьте `./bin/tools` в `PATH` или запускайте инструмент по пути `./bin/tools/kern`:
+Run directly from source or compile to a library:
 
-```sh
-kern build tests/HelloWorld/hello.kern
-kern run tests/HelloWorld/hello.kern
-kern --help
-kern build --help
-kern --version
+```bash
+kern run hello.kern
+kern build hello.kern --output out
+kern build exports.kern --library --assembly-name MyLib --output out
 ```
 
-`build` создаёт .NET DLL с CIL и `runtimeconfig.json`, а `run` сначала собирает программу и затем запускает её через `dotnet`. По умолчанию файлы помещаются в `./bin` относительно текущего каталога; `-o` или `--output` задаёт другой каталог. Повторная сборка заменяет одноимённые результаты. Для запуска нужна среда .NET 8. Имя сборки берётся из имени исходного файла.
+See [CLI Reference](docs/tooling/cli.md) for all commands, flags, reference copying behavior, and exit codes.
 
-## Проект Kern для MSBuild
-
-Проект `.kernproj` собирает все файлы `.kern` в одном каталоге и его подкаталогах (кроме `bin` и `obj`) в одну сборку. Например, `App.kernproj`:
+### With `Kern.Sdk` (MSBuild / `dotnet`)
 
 ```xml
 <Project Sdk="Kern.Sdk/0.1.5">
@@ -36,254 +44,50 @@ kern --version
 </Project>
 ```
 
-`OutputType` может быть `Exe` или `Library` (по умолчанию `Library`); имя сборки по умолчанию совпадает с именем проекта, его можно задать через `AssemblyName`. Пока поддерживается только `net8.0`.
-
-Соберите SDK из этого репозитория и добавьте полученный каталог пакетов в NuGet-источники проекта:
-
-```sh
-dotnet pack src/Kern.Sdk -o ./bin/packages
+```bash
+dotnet build
+dotnet run
 ```
 
-Например, в `NuGet.Config` рядом с `.kernproj` укажите абсолютный путь к `bin/packages` как дополнительный источник `Kern.Sdk`:
+`Kern.Sdk` bundles `Kern.Compiler` inside its `tools/` directory, includes `**/*.kern` by default, and supports standard `ProjectReference` and `PackageReference` items for interop with C#, F#, and NuGet libraries. See [SDK and MSBuild](docs/tooling/sdk-and-msbuild.md).
 
-```xml
-<configuration>
-  <packageSources>
-    <add key="kern-local" value="/absolute/path/to/kernlang/bin/packages" />
-  </packageSources>
-</configuration>
+## Key Features (v0.1.5)
+
+- **Types & memory:** `i8`–`i64`, `u8`–`u64`, `f32`, `f64`, `bool`, `char`, `string`, `object`, `Int32`-backed `enum`, `class`, `struct`, `ref struct`, `interface`, SZ-arrays (`T[]`, jagged `T[][]`), and function types `(T...) -> R` (`System.Action`/`System.Func`).
+- **Safety:** Checked integer arithmetic (`add.ovf`/`sub.ovf`/`mul.ovf`/`conv.ovf`), no implicit numeric widening, explicit `T?` nullability with flow-sensitive narrowing, `ref` lifetime checking (`Local` vs `Caller`), and `const fn` / `const` receivers.
+- **Abstraction:** Modules (`module` / `import [as]`), overloaded free functions, methods, and constructors, extension methods (`fn (self: T) ...`), single class inheritance, `virtual`/`override`, multiple interface implementation, and generics with `class`, `struct`, `new`/`new()`, and type constraints.
+- **Control flow:** `if`/`else`, `while`, `break`, `continue`, `return`, and LIFO `defer` lowered to CLR `try`/`finally`.
+- **CLR interop:** Direct calls to .NET static/instance methods, properties, single-parameter indexers, constructors, external classes/structs/enums/interfaces, generic types (e.g., `List<Int32>`), SZ-arrays, delegates, `Nullable<T>`, and metadata-driven nullability (`NullableAttribute` / `NullableContextAttribute`).
+
+## Current Boundaries
+
+Notable features not yet implemented at v0.1.5 include `comptime` (reserved keyword only), bitwise/shift operators (lexed but not parsed), `for`/`foreach`/`switch`/`try`/`catch`/`throw`, lambdas, user-defined properties/events/operators, static Kern members, generic variance, multi-dimensional arrays, CLR events/extension methods, and PDB debug symbols. See [Limitations and Quirks](docs/reference/limitations-and-quirks.md) for the complete, source-verified list.
+
+## Repository Layout
+
+```text
+src/Kern.Compiler/    Kern compiler & CLI tool (`kern`, net8.0, System.CommandLine + MetadataLoadContext)
+src/Kern.Sdk/         MSBuild project SDK (`Kern.Sdk/0.1.5`, bundles compiler under `tools/`)
+tests/Lexer/          Lexer unit tests
+tests/Parser/         Parser unit tests
+tests/HelloWorld/     End-to-end compile/run tests (27 .kern files) & diagnostic rejections (103 cases)
+tests/Assemblies/     C# <-> Kern interop library/consumer test harness
+tests/Cli/            Packaged `kern` tool tests (Python)
+tests/Sdk/            Packaged `Kern.Sdk` & ProjectReference/PackageReference tests (Python)
+docs/                 Full English documentation (plus historical plans under docs/plans/)
+.github/workflows/    CI build, tests, OIDC NuGet trusted publishing, and GitHub Releases
 ```
 
-После этого:
-
-```sh
-dotnet build App.kernproj
-dotnet run --project App.kernproj  # для OutputType Exe
-dotnet clean App.kernproj
-```
-
-Пакет SDK включает нужную версию компилятора; отдельная установка `kern` для сборки проекта не требуется. Ручной выбор файлов возможен через `EnableDefaultKernItems=false` и элементы `KernCompile`.
-
-Зависимости задаются обычными элементами MSBuild:
-
-```xml
-<ItemGroup>
-  <PackageReference Include="Example.Package" Version="1.0.0" />
-  <ProjectReference Include="../Shared/Shared.csproj" />
-</ItemGroup>
-```
-
-SDK разрешает ссылки на пакеты и проекты Kern, C# и F#, а также стандартные сборки .NET для `net8.0`. Ссылку на библиотеку Kern можно добавить и из C# или F#. Доступность отдельных API зависит от ограничений CLR interop: внешние объектные типы, generic-типы и generic-методы пока не поддерживаются. Зависимости восстанавливаются стандартным NuGet restore, их runtime-версии выбирает .NET SDK.
-
-Несколько файлов можно собрать и без проекта: `kern build main.kern helpers.kern --assembly-name App`.
-
-Обычные функции `fn` принимают позиционные аргументы с объявленными типами. `: Тип` после списка параметров задаёт тип результата: функция завершается `return выражение`. Без аннотации функция не возвращает значение. Параметры нельзя переназначать, а точка входа объявляется как `fn main()` — без параметров и типа результата.
-
-```kern
-fn scaled(value: i64, factor: i64): i64 {
-    return value * factor
-}
-
-fn main() {
-    var total = scaled(2 + 3, 4)
-    print(total)
-}
-```
-
-Тип локальной переменной можно опустить: он выводится из инициализатора. Поддерживаются все базовые числовые типы `i8`/`SByte`, `u8`/`Byte`, `i16`/`Int16`, `u16`/`UInt16`, `i32`/`Int32`, `u32`/`UInt32`, `i64`/`Int64`, `u64`/`UInt64`, `f32`/`Single`, `f64`/`Double`, а также `bool`, `char`, `string` и `object`. Целые литералы по умолчанию имеют тип `i64`, вещественные — `f64`; в типизированном контексте (инициализатор, присваивание, аргумент, `return`, сравнение с известным целым типом) литерал получает целевой тип с проверкой диапазона. Арифметика `+`, `-`, `*`, `/` и `%` работает с числами одного типа и проверяется на переполнение (`OverflowException`); неявных преобразований между разными числовыми типами нет. Явные преобразования выполняются через `expr as Type` (числовые с проверкой переполнения, `enum` ↔ целое, приведение ссылок, boxing/unboxing и проверка `T? → T`). Унарный `-` запрещён для беззнаковых типов.
-
-Сравнения возвращают `Boolean` (`bool`). Операторы `<`, `<=`, `>`, `>=` сравнивают числа одного типа или `Char`; `==` и `!=` также сравнивают `Boolean`, строки по содержимому с учётом регистра, перечисления, ссылки и nullable-значения (в том числе с `null`).
-
-Ссылочные типы по умолчанию non-nullable (`string`, `MyClass`). Nullable-тип обозначается через `?` (`string?`, `i32?`, `MyClass?`); для типов значений используется `System.Nullable<T>` со свойствами `HasValue`, `Value` и методом `GetValueOrDefault`. Литерал `null` допустим только в nullable-контексте; `T → T?` выполняется неявно, обратное преобразование требует проверки (`if x != null { ... }`, `if x == null { return ... }`, `x != null && ...`) либо явного `x as T`. Неаннотированные ссылки из внешних CLR-сборок считаются nullable (`T?`); публичные сигнатуры библиотек Kern экспортируют `NullableAttribute`.
-
-Логические операции `!`, `&&`, `||` работают только с `Boolean`; литералы — `true` и `false`. `&&` и `||` вычисляют правый операнд только при необходимости. Приоритет от высшего к низшему: унарные операции, арифметика, сравнения порядка, равенство, `&&`, `||`.
-
-## Ветвления и циклы
-
-```kern
-fn factorial(n: i64): i64 {
-    if n <= 1 {
-        return 1
-    } else {
-        return n * factorial(n - 1)
-    }
-}
-```
-
-`if` и `while` требуют условие типа `Boolean` и тело в `{ ... }`. После `if` можно написать `else { ... }` или `else if`. `while` проверяет условие перед каждой итерацией. `break` завершает ближайший цикл, а `continue` переходит к следующей проверке его условия.
-
-У каждого блока своя область видимости: локальная переменная доступна с момента объявления до конца блока, а внешнюю переменную можно использовать и изменять внутри. Инициализатор обязателен; перекрывать видимые имена нельзя. Функция с результатом должна вернуть значение на каждом пути, который может привести к концу её тела.
-
-`defer { ... }` выполняет блок при выходе из текущей области, в том числе при `return`, `break`, `continue` или исключении CLR. Если выполнено несколько `defer`, они срабатывают в обратном порядке. Тело `defer` читает текущие значения переменных на момент выхода. Из тела нельзя сделать `return` или перейти в цикл снаружи этого `defer`.
-
-## Вызовы .NET
-
-```kern
-fn main() {
-    var message: System.String = "Hello from .NET"
-    System.Console.WriteLine(message.ToUpperInvariant())
-    var count: Int32 = 42
-    System.Console.WriteLine(count.ToString("X"))
-}
-```
-
-Поддерживаются публичные статические методы из основной библиотеки .NET и `System.Console`. Перегрузка должна точно совпадать по типам и числу аргументов. Типы `Int32`, `Int64`, `Double`, `Boolean`, `Char` и `String` можно писать с префиксом `System.` или без него. Целые литералы по умолчанию имеют тип `Int64`; в инициализаторах и присваиваниях `Int32` они проверяются на 32-битный диапазон.
-
-Метод экземпляра можно вызвать на локальной переменной или на результате выражения поддерживаемого типа: `message.Trim().ToUpperInvariant()` или `System.Int32.Parse("42").ToString("X")`. В цепочке результат каждого вызова один раз вычисляется и становится получателем следующего. Если имя слева от точки совпадает с локальной переменной, оно обозначает получателя, а не тип .NET.
-
-Публичные CLR-свойства читаются как `message.Length` и `System.Environment.ExitCode`, а индексаторы по умолчанию — как `message[0]`. Присваивание вызывает публичный setter, если он есть. Для CLR-индексатора поддерживается один аргумент, и его тип должен точно совпадать с сигнатурой; целые литералы в индексе получают тип `Int32`. `String.Length` возвращает `Int32`, а индексатор — один UTF-16 `Char`; оба доступны только для чтения. Ограничения на типы в CLR-сигнатурах те же, что у вызовов .NET-методов.
-
-Обобщённые методы пока не поддерживаются.
-
-## Модули и импорты
-
-В начале файла можно объявить именованный модуль и явные импорты:
-
-```kern
-module App.Core
-import Shared.Math
-import Shared.Utils as U
-
-fn main() {
-    var x = new Shared.Math.Vector(1, 2)
-    print(U.format(x))
-}
-```
-
-Несколько файлов с одинаковым `module Foo.Bar` объединяются в один модуль; типы выпускаются в CLR namespace `Foo.Bar`, а функции модуля — в публичный статический класс `Foo.Bar.Module` (или `__Module`, если имя `Module` занято типом). `import` вносит экспортируемые имена в область видимости (при коллизии выдаётся ошибка неоднозначности) и сохраняет доступ через префикс или псевдоним `as`. Файлы без `module` попадают в default-модуль (`<KernProgram>` / `Kern.<AssemblyName>`). В режиме `Exe` во всей сборке допускается ровно одна точка входа `fn main()`.
-
-## Сборки и библиотеки
-
-```sh
-kern build Exports.kern --output ./bin/exports \
-    --library --reference ./lib/ForeignApi.dll
-```
-
-`--reference <assembly.dll>` явно добавляет сборку; флаг можно повторять. Компилятор читает метаданные через `MetadataLoadContext` и не выполняет код зависимостей. Поддерживаются внешние публичные классы, value types, `enum`, интерфейсы, одномерные SZ-массивы, конструкторы, поля, свойства, индексаторы, методы (включая `virtual`/`abstract`), наследование доступных CLR-классов (`: Foreign.Base`, `: base(...)`, `override`, `protected`-члены) и реализация внешних CLR-интерфейсов классами и структурами. Указанные сборки копируются в выходной каталог; отсутствующие транзитивные зависимости диагностируются с указанием имени сборки.
-
-## Generics, перегрузки и расширения
-
-- **CLR generics (`<T>`, `where`):** объявление и применение generic-классов, структур, интерфейсов, функций и методов (`class Box<T>`, `struct Pair<T, U>`, `List<Int32>`, `where T: class | struct | new | Base`). Ограничения проверяются при компиляции.
-- **Перегрузки и extensions:** функции, методы и конструкторы допускают перегрузку с разными типами параметров; разрешение перегрузок не зависит от порядка объявлений, неоднозначность диагностируется. Методы-расширения объявляются как `fn (self: TargetType) name(...) { ... }` и выпускаются в виде статических методов модуля; instance-методы всегда имеют приоритет над расширениями.
-
-## Функциональные типы, managed `ref` и `const`
-
-- **Делегаты:** синтаксис `(T1, T2) -> R` и `() -> void` отображается на `System.Func`/`System.Action`. Именованную функцию или метод можно преобразовать в делегат, хранить, передавать и вызывать (без замыканий и нативных function pointers).
-- **Managed `ref` и `ref struct`:** `ref T`, `ref expr` и `ref struct Name { ... }` (помечается `IsByRefLikeAttribute`). Компилятор запрещает возврат ссылок на локальные переменные/локальные структуры, хранение `ref`/byref-like в обычных полях и массивах, а также boxing byref-like типов.
-- **Транзитивный runtime `const`:** `const fn` и `const T` запрещают мутацию через `self`, вложенные поля, индексы и локальные алиасы, вызов non-`const` методов и ослабление контракта при `override`. Изменение независимых локальных переменных и новых объектов внутри `const fn` разрешено. Контракты экспортируются через `Kern.Runtime.CompilerServices.ConstAttribute` (и `IsReadOnlyAttribute` для `struct`); внешние неаннотированные методы CLR считаются non-`const`.
-
-`--library` выпускает DLL без точки входа и без `runtimeconfig.json`. Обычные функции доступны как публичные статические методы `Kern.<имя файла без расширения>`: `fn answer(): Int32` из `Exports.kern` вызывается в C# как `Kern.Exports.answer()`. Без `--library` по-прежнему требуется `fn main()`.
-
-## Классы Kern
-
-```kern
-class Counter {
-    public value: Int32
-    protected start: Int32
-    seed: Int32
-
-    init(initial: Int32) {
-        self.seed = initial
-        self.start = self.seed
-        self.value = self.start + 2
-    }
-
-    public fn add(amount: Int32): Int32 {
-        self.value = self.value + amount
-        return self.value
-    }
-}
-
-class ExtendedCounter: Counter {
-    init(initial: Int32): base(initial) {
-        self.value = self.start + 3
-    }
-}
-
-fn main() {
-    var counter = new ExtendedCounter(40)
-    print(counter.add(2))
-}
-```
-
-Поля `public` доступны снаружи класса. Поля без модификатора приватны. Поля `protected` доступны в объявившем их классе и в наследниках: из наследника — через `self` или переменную типа этого наследника либо его подкласса.
-
-`init(name: Type, ...)` объявляет типизированные параметры, а `new` передаёт им позиционные аргументы. Параметры нельзя переназначать. Запись `: base(...)` передаёт аргументы конструктору базового класса до выполнения тела наследника; если базовый конструктор без параметров, её можно опустить. В аргументах `base(...)` нельзя использовать `self`. Без `init()` компилятор добавляет конструктор без параметров.
-
-Методы экземпляра объявляются как `fn name(arg: Type): Result`. Если тип результата опущен, метод не возвращает значение. Внутри метода `self` обозначает получателя, в том числе при вызове другого метода через `self.name(...)`. Для методов действуют те же `public`, `protected` и приватность по умолчанию, что и для полей.
-
-Поддерживается один конструктор и один метод с данным именем на класс. Перегрузок пока нет.
-
-`public virtual fn` или `protected virtual fn` открывает новый виртуальный слот. Наследник переопределяет метод через `public override fn` или `protected override fn`, сохраняя видимость и типы параметров и результата. Вызов через базовый тип или через уже реализованный интерфейс выбирает переопределение фактического объекта. Одноимённый метод без `override` скрывает унаследованный метод, но не заменяет его в базовом слоте. Прямой вызов `base.method()` пока не поддерживается.
-
-## Структуры и перечисления
-
-```kern
-enum Mode { Idle, Active = 10, Done }
-
-struct Job {
-    public mode: Mode
-}
-
-fn main() {
-    var first = new Job()
-    var second = first
-    second.mode = Mode.Active
-    print(first.mode == Mode.Idle)
-}
-```
-
-`struct` создаёт CLR-тип значения. Присваивание, передача аргумента и возврат копируют значение, а вызов метода на изменяемой структуре может изменить её поля. Поля по умолчанию приватны; `public`, `init(...)` и методы работают как у классов. Без `init` поля получают CLR-значения по умолчанию. Структуры не поддерживают наследование, `protected` и рекурсивное хранение структур по значению.
-Прямое присваивание полю временной структуры или параметра запрещено. Вызов метода на таком получателе работает с копией.
-
-`enum` создаёт CLR-перечисление с базовым типом `Int32`. Первый элемент без значения получает `0`, следующие — предыдущее значение плюс один. Можно указать целый литерал, в том числе отрицательный, и дать нескольким элементам одно значение. Элементы доступны как `Mode.Active`; `==` и `!=` сравнивают только значения одного перечисления. Неявных преобразований в числа нет.
-
-## Массивы
-
-```kern
-fn main() {
-    var values: i64[] = new i64[3]
-    values[0] = 42
-    print(values[0])
-    print(values.Length)
-}
-```
-
-`T[]` — обычный CLR-массив с нулевой индексацией и длиной, задаваемой при создании. Присваивание массива копирует ссылку, а элементы-структуры хранятся по значению и могут изменяться на месте через `values[i]`. Неинициализированные элементы получают CLR-значение по умолчанию. Массивы можно хранить в полях, передавать в функции Kern и возвращать из них.
-
-Свойство `Length` возвращает `i64` и доступно только для чтения. Индексы и длины принимают `Int32` или `i64`; выход за диапазон `Int32` вызывает переполнение, а индекс вне границ массива отклоняет CLR. У `new T[n][]` создаётся только внешний массив: внутренние назначаются отдельно. Прямые вызовы .NET-методов с массивами в сигнатуре, прямоугольные и compile-time inline-массивы пока не поддерживаются.
-
-## Интерфейсы
-
-```kern
-interface Reader {
-    fn read(): i64;
-}
-
-struct Number: Reader {
-    public fn read(): i64 { return 42 }
-}
-
-fn main() {
-    var reader: Reader = new Number()
-    print(reader.read())
-}
-```
-
-Интерфейс — нативный CLR-тип с сигнатурами методов без тела. Класс или структура явно перечисляет интерфейсы после `:`; базовый класс, если есть, указывается первым. Каждый метод контракта должен иметь публичную реализацию с теми же типами параметров и результата. Класс может использовать реализацию из базового класса.
-
-При приведении класса к интерфейсу сохраняется ссылка на объект; при приведении структуры CLR упаковывает копию значения. Вызов через интерфейс выбирает реализацию фактического типа. Наследование между интерфейсами, методы с телом и импорт интерфейсов из внешних сборок пока не поддерживаются.
-
-Сквозной тест компилирует и запускает разные программы и проверяет диагностику ошибок:
-
-```sh
+## Running Tests
+
+```bash
+dotnet run --project tests/Lexer/Lexer.csproj --configuration Release
+dotnet run --project tests/Parser/Parser.csproj --configuration Release
 dotnet msbuild tests/HelloWorld/HelloWorld.proj
 ```
 
-## Автоматическая сборка
+For testing the packaged `kern` tool and `Kern.Sdk` against a local NuGet feed, see [Testing](docs/tooling/testing.md).
 
-GitHub Actions собирает `Kern.Compiler` и `Kern.Sdk` как два пакета при изменениях в `main`, pull request, тегах `v*` и ручном запуске. Workflow проверяет, что версии пакетов совпадают (а для тега — совпадают с ним), запускает тесты компилятора и проверяет установленные пакеты. Готовые `.nupkg` доступны как артефакт запуска в течение 14 дней. При отправке тега `v<версия>` после успешных проверок workflow публикует оба пакета в NuGet.org через Trusted Publishing, затем размещает пакеты и их SHA-256 в GitHub Releases. Публикация использует одноразовый ключ, полученный через OIDC; долговременный NuGet API key не нужен. Если после успешной публикации в NuGet.org завершилась ошибкой задача GitHub Release, используйте `Re-run failed jobs`: она продолжит неопубликованный черновик; существующий опубликованный релиз не изменяется.
+## Releases
 
-Пакеты разделены: `Kern.Compiler` устанавливается как .NET tool, а `Kern.Sdk` разрешается MSBuild при сборке `.kernproj`. Версии задаются в соответствующих файлах проектов и должны совпадать.
-
-Для NuGet Trusted Publishing настройте политику с владельцем пакетов `Stalis`, GitHub-репозиторием `Stalis/kernlang`, workflow-файлом `ci-release.yml` и glob `Kern.*`. Политика должна разрешать публикацию новых пакетов и новых версий; поле GitHub Environment остаётся пустым. В настройках репозитория GitHub создайте переменную Actions `NUGET_USER` с личным NuGet.org username создателя политики (не названием организации и не email). Пакеты публикуются последовательно; если второй push не удался после первого, повторная публикация этой версии столкнётся с уже существующим пакетом: проверьте состояние NuGet.org и завершите публикацию вручную или выпустите новую версию.
+Tagged pushes (`v*`) from `main` run [`.github/workflows/ci-release.yml`](.github/workflows/ci-release.yml), which verifies version parity across `Kern.Compiler.csproj`, `Kern.Sdk.csproj`, and the Git tag, runs all test suites, publishes both packages to NuGet.org via OIDC Trusted Publishing, and creates a GitHub Release with `SHA256SUMS.txt`. See [CI and Releases](docs/tooling/ci-and-releases.md).
