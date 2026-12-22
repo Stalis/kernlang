@@ -1,6 +1,6 @@
 # Getting Started
 
-Kern compiles source to .NET 8 assemblies. The repository currently declares compiler and SDK package version `0.2.0`. The v0.2 language design label refers to the current development work and does not by itself indicate a published package version.
+Kern compiles source to .NET 8 assemblies. The repository currently declares compiler and SDK package version `0.1.7`. The historical v0.2 design label does not define the future 0.2.0 release or indicate a published package version.
 
 ## Build and run a file
 
@@ -24,7 +24,7 @@ A build writes a DLL and Portable PDB. Executable builds also write a runtime co
 The tool can also be installed from a feed that contains the desired `Kern.Compiler` package:
 
 ```sh
-dotnet tool install --global Kern.Compiler --version 0.2.0
+dotnet tool install --global Kern.Compiler --version 0.1.7
 kern run hello.kern
 ```
 
@@ -35,7 +35,7 @@ Package availability and its contents depend on the configured NuGet feed.
 A project can use the locally available `Kern.Sdk` package:
 
 ```xml
-<Project Sdk="Kern.Sdk/0.2.0">
+<Project Sdk="Kern.Sdk/0.1.7">
   <PropertyGroup>
     <OutputType>Exe</OutputType>
     <TargetFramework>net8.0</TargetFramework>

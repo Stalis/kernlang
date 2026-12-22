@@ -1,6 +1,6 @@
 # Kern CLI (`kern`)
 
-The `kern` command-line interface is packaged as a .NET global/local tool by [`Kern.Compiler`](../../src/Kern.Compiler/Kern.Compiler.csproj) (`PackageId`: `Kern.Compiler`, `ToolCommandName`: `kern`, version `0.2.0`, target framework `net8.0`). Its entry point is [`src/Kern.Compiler/Program.cs`](../../src/Kern.Compiler/Program.cs), built on `System.CommandLine` `2.0.0` and `System.Reflection.MetadataLoadContext` `8.0.0`.
+The `kern` command-line interface is packaged as a .NET global/local tool by [`Kern.Compiler`](../../src/Kern.Compiler/Kern.Compiler.csproj) (`PackageId`: `Kern.Compiler`, `ToolCommandName`: `kern`, version `0.1.7`, target framework `net8.0`). Its entry point is [`src/Kern.Compiler/Program.cs`](../../src/Kern.Compiler/Program.cs), built on `System.CommandLine` `2.0.0` and `System.Reflection.MetadataLoadContext` `8.0.0`.
 
 ## Invocation
 
@@ -153,7 +153,7 @@ dotnet Kern.Compiler.dll run hello.kern
 | `PackAsTool` | `true` |
 | `ToolCommandName` | `kern` |
 | `PackageId` | `Kern.Compiler` |
-| `Version` | `0.2.0` |
+| `Version` | `0.1.7` |
 
 Dependencies: `System.Reflection.MetadataLoadContext` `8.0.0`, `System.CommandLine` `2.0.0`.
 
