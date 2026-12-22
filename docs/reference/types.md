@@ -22,6 +22,6 @@ Use CLR names such as `System.Decimal`, `System.IntPtr`, and `System.UIntPtr` di
 
 ## References and const
 
-`ref T` is a managed reference, and `ref const T` is a reference through which `T` cannot be mutated. `const ref T` is not a valid type ordering. Local `const` prevents rebinding and gives a const view of an object. For a reference local, `const r: ref T` prevents rebinding while allowing writes to the referenced mutable value. The compiler checks reference lifetimes and rejects escaping references to local state.
+`&T` is a managed reference, and `&const T` is a reference through which `T` cannot be mutated. Local `const` prevents rebinding and gives a const view of an object. For a reference local, `const r: &T` prevents rebinding while allowing writes to the referenced mutable value. The compiler checks reference lifetimes and rejects escaping references to local state.
 
 Range expressions produce a local range value. Its endpoints must be matching integer types. Range values are consumed by `for` and cannot appear in public signatures or fields.

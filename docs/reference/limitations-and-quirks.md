@@ -20,7 +20,7 @@ The lexer and parser impose nesting limits to bound recursion. `return` and bare
 - **LQ-B02** — A const-field assignment diagnostic can name the root of a dotted expression, such as `self`, rather than the field being assigned. The check still rejects the mutation.
 - **LQ-B06** — In `new T[n][m]`, the second bracket is parsed as an index on the newly allocated vector. Use `new T[rows, cols]` for rectangular allocation and `new T[n][]` for a jagged outer vector.
 - **LQ-B07** — The ordinary multi-candidate Kern overload path infers generic arguments through `BuildMethodTypeMap` without the constraint validation performed by the single-candidate path. Check constraints explicitly when relying on overloaded generic calls.
-- **LQ-Q03** — Loop nullability invalidation tracks direct local assignments but does not track mutation through `ref` aliases. A nullable local can retain stale non-null narrowing after indirect mutation.
+- **LQ-Q03** — Loop nullability invalidation tracks direct local assignments but does not track mutation through `&` aliases. A nullable local can retain stale non-null narrowing after indirect mutation.
 - **LQ-Q11** — The flow state after a `while` loop does not apply the condition's false-path narrowing.
 - **LQ-Q12** — Runtime negation of a signed minimum integer throws `OverflowException`; the binder handles the corresponding minimum literal separately.
 

@@ -350,7 +350,7 @@ public sealed partial class KernParser(ITokenStream tokens) : Parser(tokens)
     {
         if (depth >= ExpressionSyntax.MaxDepth)
             throw Unexpected("a type within the nesting limit");
-        var isByRef = TryRead(TokenKind.Keyword, "ref");
+        var isByRef = TryRead(TokenKind.Operator, "&");
         var isConst = TryRead(TokenKind.Keyword, "const");
 
         TypeSyntax type;
@@ -539,7 +539,7 @@ public sealed partial class KernParser(ITokenStream tokens) : Parser(tokens)
         var grouped = false;
         var token = Peek() ?? throw Unexpected("an expression");
         ExpressionSyntax left;
-        if (token is { Kind: TokenKind.Keyword, Text: "ref" })
+        if (token is { Kind: TokenKind.Operator, Text: "&" })
         {
             Read();
             left = new RefSyntax(token, ParseExpression(CastPrecedence + 1, depth + 1));
@@ -850,7 +850,7 @@ public readonly record struct TypeSyntax(QualifiedName Name, int ArrayDepth, boo
 
     public override string ToString()
     {
-        var prefix = (IsByRef ? "ref " : "") + (IsConst ? "const " : "");
+        var prefix = (IsByRef ? "&" : "") + (IsConst ? "const " : "");
         string text;
         if (FunctionParameters is { } fnParams)
         {

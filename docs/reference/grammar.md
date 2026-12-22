@@ -13,12 +13,12 @@ function      = ["const"] "fn" [receiver] identifier [type-parameters]
 constructor   = [visibility] type-name parameters [":" "base" arguments] body ;
 static-ctor   = "static" type-name "(" ")" body ;
 parameter     = {attribute} identifier ":" [out | in | params] type ["=" expression] ;
-type          = [ref] [const] (qualified-name [type-arguments] | function-type | tuple-type)
+type          = [&] [const] (qualified-name [type-arguments] | function-type | tuple-type)
                 ["?"] {array-layer ["?"]} ;
 array-layer   = "[" {","} "]" ;
 ```
 
-Reference parameters can also use `name: ref T`. A method declaration starts with `fn`, including one whose name equals the enclosing type. An `extern fn` and an `abstract fn` have no body. Interface method semicolons are optional.
+Reference parameters can also use `name: &T`. A method declaration starts with `fn`, including one whose name equals the enclosing type. An `extern fn` and an `abstract fn` have no body. Interface method semicolons are optional.
 
 Statements include blocks, `var` and `const` declarations, tuple destructuring, assignments, calls, `if`/`else`, `while`, `for`/`in`, loop jumps, `return`, `defer`, `throw`, `try`, and `match`. Expressions include unary and binary operations, calls, members, allocation, array indexing, casts, tuples, lambdas, ranges, pattern tests, `match`, and `try`.
 

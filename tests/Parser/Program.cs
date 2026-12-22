@@ -217,7 +217,7 @@ var flow = Parse("""
         var plus = fn(x,) => x + 1
         var typed = fn(x: i32): i32 { return x }
         const (x, y,) = (1, 2,)
-        f(ref x, out y, out var z, out _, in z, other: false,)
+        f(&x, out y, out var z, out _, in z, other: false,)
     }
     """).Functions.Single().Body;
 Equal("..=", ((RangeSyntax)((ForSyntax)flow[0]).Source).Operator.Text);
@@ -238,6 +238,11 @@ Equal(ArgumentModifier.OutVariable, ((ArgumentSyntax)arguments[2]).Modifier);
 Equal(ArgumentModifier.OutDiscard, ((ArgumentSyntax)arguments[3]).Modifier);
 Equal(ArgumentModifier.In, ((ArgumentSyntax)arguments[4]).Modifier);
 Equal("other", ((ArgumentSyntax)arguments[5]).Name!.Value.Text);
+var referenceSyntax = Parse("fn update(value: &i32): &i32 { return &value }").Functions.Single();
+Equal(true, referenceSyntax.Parameters.Single().Type.IsByRef);
+Equal(true, referenceSyntax.ReturnType!.Value.IsByRef);
+ExpectError("fn old(value: ref i32) {}", 1, 19, "Expected ')', found 'i32'.");
+ExpectError("fn old() { take(ref value) }", 1, 21, "Expected ')', found 'value'.");
 Console.WriteLine("Parser checks passed.");
 
 var bound = KernBinder.Bind(Parse("""

@@ -2,7 +2,7 @@
 
 Expressions include literals, names, member and index access, calls, `new`, casts, tuples, lambdas, ranges, `is`, `match`, and `try`. `print` accepts one argument.
 
-From lowest to highest, binary precedence is `||`, `&&`, `|`, `^`, `&`, equality, comparisons and `is`, ranges, shifts, addition/subtraction, and multiplication/division/remainder. Unary operators and `as` bind above binary operators. Use parentheses when combining unary `+`, `-`, `!`, or `ref` directly with `as`, for example `(-x) as i64` or `-(x as i64)`.
+From lowest to highest, binary precedence is `||`, `&&`, `|`, `^`, `&`, equality, comparisons and `is`, ranges, shifts, addition/subtraction, and multiplication/division/remainder. Unary operators and `as` bind above binary operators. Use parentheses when combining unary `+`, `-`, `!`, or `&` directly with `as`, for example `(-x) as i64` or `-(x as i64)`.
 
 Integer `+`, `-`, `*`, and narrowing conversions are checked. Numeric operands normally require matching types. `&`, `|`, `^`, `~`, `<<`, and `>>` operate on integers; shift counts use `i32`. `&&` and `||` short-circuit. User-defined operators map to CLR `op_*` methods.
 

@@ -6,7 +6,7 @@ Kern resolves names against the current module, imports, and referenced CLR asse
 
 Functions, constructors, methods, extensions, and supported CLR methods participate in overload resolution. Arguments may be positional or named. Named arguments map to parameter names while their expressions retain source evaluation order. A positional argument cannot follow a named argument. Optional arguments have constant defaults. A final vector parameter can use `params`.
 
-Reference parameters use `name: ref T`, `name: out T`, or `name: in T`. Calls use `ref x`, `out x`, `out var x`, `out _`, and `in x`. An `out` parameter must be assigned on normal return. CLR generic method arguments can be explicitly specified or inferred when the available argument types provide enough information. Method group conversions support explicit generic arguments.
+Reference parameters use `name: &T`, `name: out T`, or `name: in T`. Calls use `&x`, `out x`, `out var x`, `out _`, and `in x`. An `out` parameter must be assigned on normal return. CLR generic method arguments can be explicitly specified or inferred when the available argument types provide enough information. Method group conversions support explicit generic arguments.
 
 Kern does not generally perform implicit numeric widening. Nullability and constness participate in assignability. CLR reference nullability is imported from nullable metadata. Oblivious CLR reference annotations are treated as nullable by the importer.
 

@@ -71,7 +71,7 @@ public fn callDelegate(f: (i32) -> i32, x: i32): i32 { return f(x) }
 
 public fn takeRefRoundtrip(x: i32): i32 {
     var v: i32 = x
-    Foreign.Arithmetic.TakeRef(ref v)
+    Foreign.Arithmetic.TakeRef(&v)
     return v
 }
 

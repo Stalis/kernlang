@@ -483,8 +483,8 @@
       <Expected>1:69: Method 'f' signature does not match delegate 'System.Func&lt;Int32, Int32&gt;'.</Expected>
     </RejectCase>
     <RejectCase Include="return-ref-local">
-      <Source>fn bad(): ref i32 { var x: i32 = 1 return ref x } fn main() {}</Source>
-      <Expected>1:43: Cannot return a reference to local variable or local state.</Expected>
+      <Source>fn bad(): &amp;i32 { var x: i32 = 1 return &amp;x } fn main() {}</Source>
+      <Expected>1:40: Cannot return a reference to local variable or local state.</Expected>
     </RejectCase>
     <RejectCase Include="ref-struct-in-class">
       <Source>ref struct S {} class C { s: S } fn main() {}</Source>

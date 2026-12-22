@@ -130,7 +130,7 @@ fn main() {
 }
 ```
 
-`ref` can pass a writable variable to a function. `out` provides an output value and `in` provides a read-only reference.
+`&` can pass a writable variable to a function. `out` provides an output value and `in` provides a read-only reference.
 
 ```kern
 fn fill(value: out i64) { value = 42 }
