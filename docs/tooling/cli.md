@@ -1,6 +1,6 @@
 # Kern CLI (`kern`)
 
-The `kern` command-line interface is packaged as a .NET global/local tool by [`Kern.Compiler`](../../src/Kern.Compiler/Kern.Compiler.csproj) (`PackageId`: `Kern.Compiler`, `ToolCommandName`: `kern`, version `0.1.5`, target framework `net8.0`). Its entry point is [`src/Kern.Compiler/Program.cs`](../../src/Kern.Compiler/Program.cs), built on `System.CommandLine` `2.0.0` and `System.Reflection.MetadataLoadContext` `8.0.0`.
+The `kern` command-line interface is packaged as a .NET global/local tool by [`Kern.Compiler`](../../src/Kern.Compiler/Kern.Compiler.csproj) (`PackageId`: `Kern.Compiler`, `ToolCommandName`: `kern`, version `0.2.0`, target framework `net8.0`). Its entry point is [`src/Kern.Compiler/Program.cs`](../../src/Kern.Compiler/Program.cs), built on `System.CommandLine` `2.0.0` and `System.Reflection.MetadataLoadContext` `8.0.0`.
 
 ## Invocation
 
@@ -36,6 +36,7 @@ At least one source file is required.
 | --- | --- | --- | --- | --- | --- |
 | `--output` | `-o` | `string` | `bin` | `build`, `run` | Directory for build output (created if it does not exist). |
 | `--assembly-name` | — | `string?` | Stem of first source file | `build`, `run` | Output assembly base name (without `.dll`). |
+| `--assembly-version` | — | `string?` | `1.0.0.0` | `build`, `run` | Assembly version, normalized to four numeric components. |
 | `--reference` | — | `string[]` | `[]` | `build`, `run` | Path to a referenced assembly; may be specified multiple times. |
 | `--library` | — | `bool` | `false` | `build` only | Build a class library without an entry point or `.runtimeconfig.json`. |
 | `--source-list` | — | `string?` | `null` | `build`, `run` *(hidden)* | Path to a text file containing source file paths, one per line. Blank/whitespace lines are ignored. |
@@ -87,24 +88,13 @@ Before loading metadata, `AssemblyReferences` validates every reference:
 - During runtime copying of `--reference` entries, if a referenced file's name matches `<name>.dll` or `<name>.runtimeconfig.json` (case-insensitive), the build fails with:
   `Reference '<reference>' conflicts with an output file.`
 
-## Output Staging and Atomicity
+## Output Staging
 
-Compilation emits the assembly image into memory first (`KernIlEmitter.Emit`). Only after parsing, binding, and IL emission succeed does the CLI touch the output directory:
+Successful builds emit a DLL and Portable PDB. Executables also receive a runtime configuration file. Library builds remove a previous runtime configuration for the same assembly name. Explicit references are copied to the output directory as described above.
 
-1. Ensures the `--output` directory exists.
-2. Creates a temporary staging directory named `.kern-<32-hex-guid>` inside `--output`.
-3. Writes `<name>.dll` into staging.
-4. For executables (`--library` not set), writes `<name>.runtimeconfig.json` into staging:
-   ```json
-   {"runtimeOptions":{"tfm":"net8.0","framework":{"name":"Microsoft.NETCore.App","version":"8.0.0"}}}
-   ```
-5. Copies each `--reference` DLL into staging (skipping files already at `<output>/<fileName>`).
-6. Moves staged reference DLLs into `--output` with `overwrite: true`.
-7. Moves `<name>.dll` into `--output` with `overwrite: true`.
-8. If `--library` is set, deletes any existing `<output>/<name>.runtimeconfig.json`; otherwise moves the staged `<name>.runtimeconfig.json` into `--output` with `overwrite: true`.
-9. Deletes the staging directory in a `finally` block (ignoring `IOException` and `UnauthorizedAccessException`).
+The compiler creates artifacts in a temporary staging directory under the output directory. Before publication it saves existing destinations, then moves staged files into place. If publication encounters an I/O or access error, it attempts to restore already replaced files. Compilation errors occur before publication.
 
-If any error occurs before step 6, previously built artifacts in `--output` remain unchanged.
+Portable PDB documents use absolute source paths and SHA-256 source checksums. Rebuilding unchanged input at the same paths produces identical PE and PDB files. The MVID is derived independently of source paths.
 
 ## Execution (`run`)
 
@@ -163,7 +153,7 @@ dotnet Kern.Compiler.dll run hello.kern
 | `PackAsTool` | `true` |
 | `ToolCommandName` | `kern` |
 | `PackageId` | `Kern.Compiler` |
-| `Version` | `0.1.5` |
+| `Version` | `0.2.0` |
 
 Dependencies: `System.Reflection.MetadataLoadContext` `8.0.0`, `System.CommandLine` `2.0.0`.
 

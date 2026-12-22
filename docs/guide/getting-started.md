@@ -1,35 +1,10 @@
 # Getting Started
 
-This guide walks through installing and running the **Kern** compiler (`kern`), compiling your first executable and library, and setting up MSBuild projects with `Kern.Sdk`.
+Kern compiles source to .NET 8 assemblies. The repository currently declares compiler and SDK package version `0.2.0`. The v0.2 language design label refers to the current development work and does not by itself indicate a published package version.
 
-> **Snapshot:** Version **`0.1.5`** · Target runtime **`net8.0`** · Verified against commit `935e98a`
+## Build and run a file
 
-## Prerequisites
-
-- **.NET 8 SDK** (`net8.0`). Both `Kern.Compiler` and `Kern.Sdk` currently target `net8.0` only; `Kern.Sdk` fails the build if `TargetFramework` is set to anything else.
-- Optional: a local clone of this repository if you want to run the compiler directly from source or run the test suite.
-
-## Hello, World with the `kern` CLI
-
-The compiler is packaged as a .NET global tool named `kern` (`Kern.Compiler` `0.1.5`).
-
-### Option 1: Install the global tool
-
-```bash
-dotnet tool install --global Kern.Compiler --version 0.1.5
-```
-
-### Option 2: Run from source
-
-From the repository root, invoke the compiler project directly with `dotnet run`:
-
-```bash
-dotnet run --project src/Kern.Compiler/Kern.Compiler.csproj -- --help
-```
-
-### Write and run your first program
-
-Create `hello.kern` (from [`tests/HelloWorld/hello.kern`](../../tests/HelloWorld/hello.kern)):
+Create `hello.kern`:
 
 ```kern
 fn main() {
@@ -37,75 +12,30 @@ fn main() {
 }
 ```
 
-Compile and run it in one step:
+With a locally available compiler:
 
-```bash
+```sh
+dotnet run --project src/Kern.Compiler/Kern.Compiler.csproj -- run hello.kern
+dotnet run --project src/Kern.Compiler/Kern.Compiler.csproj -- build hello.kern --output out
+```
+
+A build writes a DLL and Portable PDB. Executable builds also write a runtime configuration file. A library build uses `--library` and does not require `main`.
+
+The tool can also be installed from a feed that contains the desired `Kern.Compiler` package:
+
+```sh
+dotnet tool install --global Kern.Compiler --version 0.2.0
 kern run hello.kern
 ```
 
-Expected output:
+Package availability and its contents depend on the configured NuGet feed.
 
-```text
-Hello, World!
-```
+## Use the SDK
 
-To compile without running:
-
-```bash
-kern build hello.kern --output out
-```
-
-Running `kern build` writes two files into `out/`:
-
-- `hello.dll` — the compiled ECMA-335 IL assembly (named after the first source file unless `--assembly-name` is passed).
-- `hello.runtimeconfig.json` — runtime configuration targeting `net8.0` (`Microsoft.NETCore.App` `8.0.0`).
-
-You can execute the built assembly with `dotnet out/hello.dll`.
-
-> **Note:** When `--output` (`-o`) is omitted, output goes to `./bin`. The compiler writes artifacts into a temporary staging directory (`.kern-<guid>`) inside the output directory before moving them into place.
-
-## Common CLI Workflows
-
-### Build a class library
-
-Use `--library` to compile without requiring `fn main()`. Library mode omits `<AssemblyName>.runtimeconfig.json` (and deletes an existing one with that name in the output directory if present):
-
-```bash
-kern build exports.kern --library --assembly-name MyLib --output out
-```
-
-### Compile multiple source files
-
-Pass multiple `.kern` files as positional arguments:
-
-```bash
-kern build math.kern main.kern --assembly-name App --output out
-```
-
-When multiple files are passed, diagnostics include the source file path along with line and column numbers.
-
-### Reference external .NET assemblies
-
-Pass `--reference <path>` once per assembly:
-
-```bash
-kern build exports.kern --library --reference path/to/ForeignApi.dll --output out
-```
-
-Each referenced DLL is also copied into the output directory unless it is already located there. If a reference filename collides with `<AssemblyName>.dll` or `<AssemblyName>.runtimeconfig.json`, the compiler exits with an error.
-
-> **Note:** See the [CLI Reference](../tooling/cli.md) for all flags (including the internal `--source-list` and `--reference-list` flags used by MSBuild), `DOTNET_HOST_PATH`, and exit codes.
-
-## Building with `Kern.Sdk` (MSBuild / `dotnet`)
-
-For multi-file projects, project-to-project references, or NuGet packages, use `Kern.Sdk`. The SDK bundles `Kern.Compiler` inside its `tools/` directory, so you do not need to install `kern` separately.
-
-### Executable project
-
-Create `App.kernproj`:
+A project can use the locally available `Kern.Sdk` package:
 
 ```xml
-<Project Sdk="Kern.Sdk/0.1.5">
+<Project Sdk="Kern.Sdk/0.2.0">
   <PropertyGroup>
     <OutputType>Exe</OutputType>
     <TargetFramework>net8.0</TargetFramework>
@@ -113,53 +43,4 @@ Create `App.kernproj`:
 </Project>
 ```
 
-Place one or more `.kern` files in the project directory (for example `main.kern`), then run:
-
-```bash
-dotnet build
-dotnet run
-```
-
-### Library project
-
-`OutputType` defaults to `Library` and `TargetFramework` defaults to `net8.0` in [`Sdk.props`](../../src/Kern.Sdk/Sdk/Sdk.props), so a minimal library project file is:
-
-```xml
-<Project Sdk="Kern.Sdk/0.1.5">
-</Project>
-```
-
-### Project layout and MSBuild defaults
-
-`Kern.Sdk` automatically includes `**/*.kern` while excluding default MSBuild excludes, `bin/**`, and `obj/**` (see [`Sdk.targets`](../../src/Kern.Sdk/Sdk/Sdk.targets)).
-
-| Property | Default | Notes |
-| --- | --- | --- |
-| `OutputType` | `Library` | Must be `Exe` or `Library`; other values fail `_ValidateKernProject`. |
-| `TargetFramework` | `net8.0` | Must be `net8.0`; other TFMs fail `_ValidateKernProject`. |
-| `EnableDefaultKernItems` | `true` | Set to `false` to list `<KernCompile Include="..." />` items manually. |
-| `UseAppHost` | `false` | Runs via `dotnet <Assembly>.dll`; no native apphost is produced. |
-| `ProduceReferenceAssembly` | `false` | No separate `ref/` assembly is generated. |
-| `DebugSymbols` | `false` | PDB debug symbols are not emitted in v0.1.5. |
-| `GenerateAssemblyInfo` | `false` | Assembly metadata attributes are not auto-generated. |
-| `GenerateTargetFrameworkAttribute` | `false` | `TargetFrameworkAttribute` is not auto-generated. |
-
-To reference C#, F#, other Kern projects, or NuGet packages, add standard `<ProjectReference>` or `<PackageReference>` items inside an `<ItemGroup>`. See the [CLR Interop Guide](clr-interop.md) for complete examples.
-
-## Diagnostics and Errors
-
-`Kern.Compiler` currently uses a fail-fast diagnostic model: it reports the first parse, bind, or I/O error to `stderr` and exits with code `1`. In MSBuild-style single-error format, compiler diagnostics look like:
-
-```text
-path/to/file.kern(line,column): error KERN0001: <message>
-```
-
-Single-file CLI invocations format locations as `line:column: <message>`.
-
-## Next Steps
-
-- [Language Tour](language-tour.md) — Learn Kern syntax and semantics through verified examples from the test suite.
-- [CLR Interop Guide](clr-interop.md) — Call .NET APIs, consume NuGet packages, and export Kern libraries to C# and F#.
-- [CLI Reference](../tooling/cli.md) and [SDK and MSBuild](../tooling/sdk-and-msbuild.md) — Detailed tooling reference.
-- [Testing](../tooling/testing.md) — Run the compiler, interop, CLI, and SDK test suites.
-- [Limitations and Quirks](../reference/limitations-and-quirks.md) — Know the exact boundaries of v0.1.5 before writing production code.
+Place `.kern` files next to the project and run `dotnet build` or `dotnet run`. The SDK includes Kern files by default and supports project and package references. It emits a Portable PDB with the assembly. See [SDK and MSBuild](../tooling/sdk-and-msbuild.md) for configuration and [CLI](../tooling/cli.md) for direct compilation.

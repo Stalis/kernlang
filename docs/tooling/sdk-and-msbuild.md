@@ -1,6 +1,6 @@
 # `Kern.Sdk` and MSBuild Integration
 
-[`Kern.Sdk`](../../src/Kern.Sdk/Kern.Sdk.csproj) is an MSBuild project SDK (`PackageId`: `Kern.Sdk`, `Version`: `0.1.5`) that integrates Kern compilation into the standard `Microsoft.NET.Sdk` build, run, clean, `ProjectReference`, and `PackageReference` lifecycle.
+[`Kern.Sdk`](../../src/Kern.Sdk/Kern.Sdk.csproj) is an MSBuild project SDK (`PackageId`: `Kern.Sdk`, `Version`: `0.2.0`) that integrates Kern compilation into the standard `Microsoft.NET.Sdk` build, run, clean, `ProjectReference`, and `PackageReference` lifecycle.
 
 ## Package Layout
 
@@ -12,7 +12,7 @@ In [`src/Kern.Sdk/Kern.Sdk.csproj`](../../src/Kern.Sdk/Kern.Sdk.csproj):
 | --- | --- |
 | `TargetFramework` | `net8.0` |
 | `PackageId` | `Kern.Sdk` |
-| `Version` | `0.1.5` |
+| `Version` | `0.2.0` |
 | `IncludeBuildOutput` | `false` — no `lib/` assembly is packed for `Kern.Sdk` itself. |
 | `SuppressDependenciesWhenPacking` | `true` — prevents emitting package dependencies in the `.nuspec`. |
 | `NoWarn` | `$(NoWarn);NU5128` — suppresses the missing `lib/`/`ref/` asset warning for tools/SDK packages. |
@@ -23,7 +23,7 @@ In [`src/Kern.Sdk/Kern.Sdk.csproj`](../../src/Kern.Sdk/Kern.Sdk.csproj):
 Resulting `.nupkg` layout:
 
 ```text
-Kern.Sdk.0.1.5.nupkg
+Kern.Sdk.0.2.0.nupkg
 ├── Sdk/
 │   ├── Sdk.props
 │   └── Sdk.targets
@@ -36,7 +36,7 @@ Kern.Sdk.0.1.5.nupkg
 ## Minimal Project File
 
 ```xml
-<Project Sdk="Kern.Sdk/0.1.5">
+<Project Sdk="Kern.Sdk/0.2.0">
   <PropertyGroup>
     <OutputType>Exe</OutputType>
     <AssemblyName>Demo</AssemblyName>
@@ -59,9 +59,10 @@ Projects conventionally use the `.kernproj` extension. When `<OutputType>` is om
 | `GenerateTargetFrameworkAttribute` | `false` | Forced | Disables `[TargetFramework]` source generation. |
 | `ProduceReferenceAssembly` | `false` | Forced | Disables separate `ref/` assembly output. |
 | `UseAppHost` | `false` | Forced | Runs executables via `dotnet <AssemblyName>.dll` rather than a native apphost. |
-| `DebugSymbols` | `false` | Forced | Disables PDB generation (Kern does not emit debug symbols). |
+| `DebugSymbols` | `false` in SDK props, `true` in SDK targets | Set by the SDK | Portable PDBs are emitted alongside the DLL. |
+| `DebugType` | `portable` | Set by SDK targets | Portable PDB format. |
 
-In [`src/Kern.Sdk/Sdk/Sdk.targets`](../../src/Kern.Sdk/Sdk/Sdk.targets), one additional property is computed:
+In [`src/Kern.Sdk/Sdk/Sdk.targets`](../../src/Kern.Sdk/Sdk/Sdk.targets), the library option and assembly version are computed. `AssemblyVersion` takes precedence over `Version` and is passed via `--assembly-version`.
 
 | Property | Condition | Value |
 | --- | --- | --- |
@@ -112,12 +113,13 @@ Replaces the `Microsoft.NET.Sdk` compiler invocation:
      --source-list "$(IntermediateOutputPath)kern.sources" \
      --assembly-name "$(AssemblyName)" \
      --output "$(IntermediateOutputPath)" \
-     $(KernLibraryOption)
+     $(KernLibraryOption) $(_KernVersionOption)
    ```
 6. Registers generated files in `FileWrites` so `dotnet clean` removes them:
    - `$(IntermediateOutputPath)kern.sources`
    - `$(IntermediateOutputPath)kern.references`
    - `$(IntermediateOutputPath)$(AssemblyName).dll`
+   - `$(IntermediateOutputPath)$(AssemblyName).pdb`
    - `$(IntermediateOutputPath)$(AssemblyName).runtimeconfig.json`
 
 ## Reference Flow and Multi-Language Interop
@@ -134,7 +136,7 @@ The SDK test suite verifies all of the following configurations (see [Testing](t
 - A Kern executable consuming C#, F#, another Kern project, and `net8.0` framework assemblies via `<ProjectReference>`
 - Kern executables and libraries consuming NuGet packages with distinct `ref/net8.0/` and `lib/net8.0/` DLLs and transitive dependencies via `<PackageReference>`
 - C# and F# projects consuming a Kern library that itself depends on a `<PackageReference>`
-- Clean errors for missing packages, missing project references, and unsupported generic CLR calls
+- Clean errors for missing packages, missing project references, and CLR calls whose generic type arguments cannot be inferred
 
 ## Using a Local SDK Feed
 

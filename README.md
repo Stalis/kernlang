@@ -2,7 +2,7 @@
 
 Kern is a statically typed programming language that compiles directly to .NET 8 assemblies (ECMA-335 IL) with checked integer arithmetic, explicit nullability, `defer`, value/reference types, `ref struct`, `const` methods, generics, and direct CLR interoperability.
 
-> **Current state:** Version **`0.1.5`** · Target runtime **`net8.0`** · Documentation snapshot at commit `935e98a` (2026-12-22)
+> **Current state:** The compiler and SDK projects declare package version **0.2.0** and target **net8.0**. The current development tree implements the v0.2 language and CLR integration design. Package availability depends on the configured feed.
 
 ## Documentation
 
@@ -36,7 +36,7 @@ See [CLI Reference](docs/tooling/cli.md) for all commands, flags, reference copy
 ### With `Kern.Sdk` (MSBuild / `dotnet`)
 
 ```xml
-<Project Sdk="Kern.Sdk/0.1.5">
+<Project Sdk="Kern.Sdk/0.2.0">
   <PropertyGroup>
     <OutputType>Exe</OutputType>
     <TargetFramework>net8.0</TargetFramework>
@@ -51,26 +51,24 @@ dotnet run
 
 `Kern.Sdk` bundles `Kern.Compiler` inside its `tools/` directory, includes `**/*.kern` by default, and supports standard `ProjectReference` and `PackageReference` items for interop with C#, F#, and NuGet libraries. See [SDK and MSBuild](docs/tooling/sdk-and-msbuild.md).
 
-## Key Features (v0.1.5)
+## Language and CLR integration
 
-- **Types & memory:** `i8`–`i64`, `u8`–`u64`, `f32`, `f64`, `bool`, `char`, `string`, `object`, `Int32`-backed `enum`, `class`, `struct`, `ref struct`, `interface`, SZ-arrays (`T[]`, jagged `T[][]`), and function types `(T...) -> R` (`System.Action`/`System.Func`).
-- **Safety:** Checked integer arithmetic (`add.ovf`/`sub.ovf`/`mul.ovf`/`conv.ovf`), no implicit numeric widening, explicit `T?` nullability with flow-sensitive narrowing, `ref` lifetime checking (`Local` vs `Caller`), and `const fn` / `const` receivers.
-- **Abstraction:** Modules (`module` / `import [as]`), overloaded free functions, methods, and constructors, extension methods (`fn (self: T) ...`), single class inheritance, `virtual`/`override`, multiple interface implementation, and generics with `class`, `struct`, `new`/`new()`, and type constraints.
-- **Control flow:** `if`/`else`, `while`, `break`, `continue`, `return`, and LIFO `defer` lowered to CLR `try`/`finally`.
-- **CLR interop:** Direct calls to .NET static/instance methods, properties, single-parameter indexers, constructors, external classes/structs/enums/interfaces, generic types (e.g., `List<Int32>`), SZ-arrays, delegates, `Nullable<T>`, and metadata-driven nullability (`NullableAttribute` / `NullableContextAttribute`).
+- **Types and safety:** fixed-width integers, floating-point types, CLR Decimal, classes, structs, interfaces, enums, tuples, generics, nullable types, vectors and rectangular arrays, managed references, and const views.
+- **Control flow:** conditional branches, loops, ranges, match, exceptions, and LIFO defer.
+- **Abstraction:** lambdas and closures, properties and indexers, operator overloads, extension methods, variance, named and default arguments, and reference parameters.
+- **CLR interop:** direct CLR member calls, CLR event subscriptions, explicit interface implementations, attributes, and P/Invoke.
+- **Tooling:** executable and library builds, Portable PDB output, deterministic MVIDs, and MSBuild project and package references.
 
-## Current Boundaries
-
-Notable features not yet implemented at v0.1.5 include `comptime` (reserved keyword only), bitwise/shift operators (lexed but not parsed), `for`/`foreach`/`switch`/`try`/`catch`/`throw`, lambdas, user-defined properties/events/operators, static Kern members, generic variance, multi-dimensional arrays, CLR events/extension methods, and PDB debug symbols. See [Limitations and Quirks](docs/reference/limitations-and-quirks.md) for the complete, source-verified list.
+See [Limitations and Quirks](docs/reference/limitations-and-quirks.md) for current boundaries.
 
 ## Repository Layout
 
 ```text
 src/Kern.Compiler/    Kern compiler & CLI tool (`kern`, net8.0, System.CommandLine + MetadataLoadContext)
-src/Kern.Sdk/         MSBuild project SDK (`Kern.Sdk/0.1.5`, bundles compiler under `tools/`)
+src/Kern.Sdk/         MSBuild project SDK (`Kern.Sdk/0.2.0`, bundles compiler under `tools/`)
 tests/Lexer/          Lexer unit tests
 tests/Parser/         Parser unit tests
-tests/HelloWorld/     End-to-end compile/run tests (27 .kern files) & diagnostic rejections (103 cases)
+tests/HelloWorld/     End-to-end compile/run and diagnostic tests
 tests/Assemblies/     C# <-> Kern interop library/consumer test harness
 tests/Cli/            Packaged `kern` tool tests (Python)
 tests/Sdk/            Packaged `Kern.Sdk` & ProjectReference/PackageReference tests (Python)

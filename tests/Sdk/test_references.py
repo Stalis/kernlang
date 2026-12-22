@@ -8,7 +8,7 @@ import zipfile
 from xml.sax.saxutils import escape
 
 feed = Path(sys.argv[1]).resolve()
-sdk = "Kern.Sdk/" + os.environ.get("KERN_VERSION", "0.1.5")
+sdk = "Kern.Sdk/" + os.environ.get("KERN_VERSION", "0.2.0")
 with tempfile.TemporaryDirectory(prefix="kern references ") as tmp:
     root = Path(tmp).resolve()
     local = root / "feed"

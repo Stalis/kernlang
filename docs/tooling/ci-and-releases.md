@@ -103,9 +103,9 @@ No long-lived NuGet API key secret is required.
 1. Bump `<Version>` identically in both:
    - [`src/Kern.Compiler/Kern.Compiler.csproj`](../../src/Kern.Compiler/Kern.Compiler.csproj)
    - [`src/Kern.Sdk/Kern.Sdk.csproj`](../../src/Kern.Sdk/Kern.Sdk.csproj)
-   (The version strings in `tests/Cli/test_cli.py`, `tests/Sdk/test_sdk.py`, and `tests/Sdk/test_references.py` also default to `0.1.5` when `KERN_VERSION` is unset; CI sets `KERN_VERSION` automatically.)
+   (The version strings in `tests/Cli/test_cli.py`, `tests/Sdk/test_sdk.py`, and `tests/Sdk/test_references.py` also default to `0.2.0` when `KERN_VERSION` is unset; CI sets `KERN_VERSION` automatically.)
 2. Merge the change to `main` and wait for the `packages` job to pass.
-3. Tag the commit on `main` as `v<version>` (for example, `v0.1.5`) and push the tag.
+3. Tag the commit on `main` as `v<version>` (for example, `v0.2.0`) and push the tag.
 4. Confirm `packages`, `publish_nuget`, and `release` all succeed, and verify the published packages and `SHA256SUMS.txt` on the GitHub release.
 
 ## Existing Tags
@@ -118,7 +118,7 @@ Tags in this repository (`git tag -l --sort=creatordate`):
 | `push` | Non-`v*` tag (`3bf2c75`, 2026-12-21); does not match the `v*` release trigger |
 | `v0.1.1` | `00a310a` (2026-12-21) |
 | `v0.1.3` | `3800142` (2026-12-21) |
-| `v0.1.5` | Current package version (`5cb8c8c`, 2026-12-21) |
+| `v0.1.5` | Historical tag (`5cb8c8c`, 2026-12-21). Current projects declare `0.2.0`. |
 
 ## See Also
 
