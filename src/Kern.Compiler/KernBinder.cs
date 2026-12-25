@@ -8,6 +8,7 @@ namespace Kern.Compiler;
 public sealed partial class KernBinder
 {
     private readonly Dictionary<string, ModuleScope> modules = new(StringComparer.Ordinal);
+    private readonly Monomorphizer monomorphizer = new();
     private readonly Dictionary<BoundAggregate, AggregateScope> aggregateScopes = new();
     private readonly Dictionary<PrimitiveTypeCode, MethodInfo> printMethods = new();
     private readonly IReadOnlyList<Assembly> references;
@@ -78,11 +79,14 @@ public sealed partial class KernBinder
                     Visibility = declaration.Visibility, Modifiers = declaration.Modifiers,
                 };
                 type.TypeParameters = CreateTypeParameters(declaration.TypeParameters, isMethod: false, owner: type);
+                type.ConstParameters = CreateConstParameters(declaration.GenericParameters, file);
                 if (!module.HasType(name.Text))
                 {
                     module.Aggregates.Add(name.Text, type);
                     aggregateScopes.Add(type, new AggregateScope(type));
                     allAggregates.Add((file, declaration, type));
+                    if (type.IsValueGenericTemplate)
+                        templateAggregates[type] = (declaration, file);
                 }
                 else
                 {
@@ -154,6 +158,24 @@ public sealed partial class KernBinder
                     throw Error(name, "Entry point 'main' must have no parameters or return type.");
 
                 var isExtension = function.Receiver is not null;
+                var constParams = CreateConstParameters(function.GenericParameters, file);
+                if (constParams.Length > 0)
+                {
+                    var templateRoutine = new BoundRoutine(name.Text, null, [], KernType.Void, function.Visibility, BoundSpan.From(name))
+                    {
+                        ModuleName = module.Name,
+                        ConstParameters = constParams,
+                        IsExtension = isExtension,
+                        IsConst = function.IsConst,
+                        IsComptime = function.IsComptime,
+                        Modifiers = function.Modifiers,
+                    };
+                    templateFunctions[templateRoutine] = (function, file);
+                    var group = isExtension ? module.GetOrCreateExtensionGroup(name.Text) : module.GetOrCreateFunctionGroup(name.Text);
+                    group.Add(templateRoutine);
+                    allFunctions.Add((file, function, templateRoutine));
+                    continue;
+                }
                 var typeParams = CreateTypeParameters(function.TypeParameters, isMethod: true, owner: null);
                 using (PushTypeParameters(typeParams))
                 {
@@ -225,6 +247,8 @@ public sealed partial class KernBinder
 
         foreach (var (file, syntax, type) in allAggregates)
         {
+            if (type.IsValueGenericTemplate)
+                continue;
             using (PushTypeParameters(type.TypeParameters))
                 BindMembers(syntax, type, file);
         }
@@ -239,9 +263,11 @@ public sealed partial class KernBinder
         }
 
         foreach (var (file, declaration, type) in allAggregates)
-            BindTypeAttributes(declaration, type, file);
+            if (!type.IsValueGenericTemplate)
+                BindTypeAttributes(declaration, type, file);
         foreach (var (file, declaration, routine) in allFunctions)
-            BindRoutineAttributes(routine, declaration.Attributes, declaration.ReturnAttributes, declaration.Parameters, file);
+            if (!routine.IsValueGenericTemplate)
+                BindRoutineAttributes(routine, declaration.Attributes, declaration.ReturnAttributes, declaration.Parameters, file);
         foreach (var (file, declaration, type) in allEnums)
             BindAttributes(declaration.Attributes, type, AttributeTargets.Enum, file);
         foreach (var (file, declaration, type) in allInterfaces)
@@ -257,6 +283,8 @@ public sealed partial class KernBinder
         // Phase 5: Bind bodies.
         foreach (var (file, syntax, routine) in allFunctions.OrderByDescending(static item => item.Routine.IsComptime))
         {
+            if (routine.IsValueGenericTemplate)
+                continue;
             using (PushTypeParameters(routine.TypeParameters))
                 if (!routine.Modifiers.HasFlag(DeclarationModifiers.Extern))
                     BindBody(routine, syntax.Body, file);
@@ -264,6 +292,8 @@ public sealed partial class KernBinder
 
         foreach (var (file, syntax, type) in allAggregates)
         {
+            if (type.IsValueGenericTemplate)
+                continue;
             using (PushTypeParameters(type.TypeParameters))
             {
                 var ctorSyntaxes = syntax.Constructors is { Count: > 0 } cs
@@ -304,7 +334,30 @@ public sealed partial class KernBinder
             allInterfaces.Select(static i => i.Type).ToArray())
         {
             Modules = orderedModules, Attributes = boundAttributes.ToArray(),
+            InlineArrays = monomorphizer.InlineArrays.ToArray(),
         };
+    }
+
+    private BoundConstParameter[] CreateConstParameters(IReadOnlyList<GenericParameterSyntax> parameters, FileContext file)
+    {
+        var constParams = parameters.Where(p => p.IsConst).ToArray();
+        if (constParams.Length == 0)
+            return [];
+        var result = new BoundConstParameter[constParams.Length];
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        for (var i = 0; i < constParams.Length; i++)
+        {
+            var cp = constParams[i];
+            if (!seen.Add(cp.Name.Text))
+                throw Error(cp.Name, $"Duplicate const generic parameter '{cp.Name.Text}'.");
+            if (cp.ValueType is not { } valueTypeSyntax)
+                throw Error(cp.Name, $"const generic parameter '{cp.Name.Text}' requires a type annotation.");
+            var valueType = ResolveType(valueTypeSyntax, file);
+            if (!ComptimeEvaluator.IsValidConstGenericType(valueType))
+                throw Error(cp.Name, $"Type '{valueType}' cannot be used for a const generic parameter. Allowed: bool, integers, char, string, enum.");
+            result[i] = new BoundConstParameter(cp.Name.Text, i, valueType, BoundSpan.From(cp.Name));
+        }
+        return result;
     }
 
     private static BoundTypeParameter[] CreateTypeParameters(IReadOnlyList<Token>? tokens, bool isMethod, object? owner)
@@ -1609,7 +1662,11 @@ public sealed partial class KernBinder
         else
         {
             var variable = scope.Names.Find(name.First.Text);
-            if (variable is not null)
+            if (variable is null && ambientConstMap is not null && ambientConstMap.TryGetValue(name.First.Text, out var constVal))
+            {
+                value = constVal.ToBoundExpression(span);
+            }
+            else if (variable is not null)
             {
                 RegisterLambdaCapture(variable, scope, name.First);
                 if (scope.Unassigned.Contains(variable) && !write)
@@ -1711,6 +1768,10 @@ public sealed partial class KernBinder
 
         if (receiver.Type.IsNullable)
             throw Error(name, $"Cannot access member '{name.Text}' on nullable type '{receiver.Type}'.");
+
+        if (receiver.Type.IsFixedArray && name.Text == "Length")
+            return write ? throw Error(name, "Array length is read-only.")
+                : new BoundInteger(receiver.Type.FixedArrayLength, new KernType(PrimitiveTypeCode.Int64), BoundSpan.From(name));
 
         if (receiver.Type.ArrayDepth != 0 && name.Text == "Length")
             return write ? throw Error(name, "Array length is read-only.") : new BoundArrayLength(receiver, BoundSpan.From(name));
@@ -2079,24 +2140,11 @@ public sealed partial class KernBinder
 
     private BoundExpression EvaluateComptimeCall(BoundCall call, Token site)
     {
-        if (call.Method.Body.Count == 0 || call.Method.Parameters.Any(p => !IsPrimitiveComptimeType(p.Type)) ||
-            !IsPrimitiveComptimeType(call.Type))
-            throw Error(site, $"comptime function '{call.Method.Name}' requires a body and primitive parameters and result.");
-        var values = new Dictionary<BoundVariable, object?>();
-        object? result = null;
-        var budget = 100000;
         try
         {
-            for (var i = 0; i < call.Arguments.Count; i++)
-                values[call.Method.Parameters[i]] = ComptimeExpression(call.Arguments[i], values, BoundSpan.From(site));
-            var returned = ComptimeStatements(call.Method.Body, values, ref result, ref budget);
-            if (!returned)
-                throw new InvalidOperationException($"comptime function '{call.Method.Name}' exited without returning a value");
-            if (call.Type.IsBoolean)
-                return new BoundInteger(ComptimeTruth(result) ? 1 : 0, call.Type, call.Span);
-            if (call.Type.IsFloatingPoint)
-                return new BoundReal(Convert.ToDouble(result, CultureInfo.InvariantCulture), call.Type, call.Span);
-            return new BoundInteger(Convert.ToInt64(result, CultureInfo.InvariantCulture), call.Type, call.Span);
+            var evaluator = new ComptimeEvaluator();
+            var value = evaluator.EvaluateCall(call);
+            return value.ToBoundExpression(call.Span);
         }
         catch (Exception ex) when (ex is not CompilationException)
         {
@@ -2104,121 +2152,67 @@ public sealed partial class KernBinder
         }
     }
 
-    private static bool IsPrimitiveComptimeType(KernType type) => type.IsBoolean || type.IsInteger || type.IsFloatingPoint;
-
-    private static bool ComptimeStatements(IReadOnlyList<BoundStatement> statements, Dictionary<BoundVariable, object?> values,
-        ref object? result, ref int budget)
+    private BoundExpression BindComptimeExpression(ComptimeExpressionSyntax expr, RoutineScope scope, int depth, KernType? expectedType)
     {
-        foreach (var statement in statements)
+        var inner = BindExpression(expr.Expression, scope, depth + 1, expectedType);
+        try
         {
-            if (--budget < 0)
-                throw new InvalidOperationException("step limit exceeded");
-            switch (statement)
-            {
-                case BoundDeclaration d:
-                    values[d.Variable] = ComptimeExpression(d.Value, values, d.Span);
-                    break;
-                case BoundAssignment { Target: BoundVariablePlace place } a:
-                    values[place.Variable] = ComptimeExpression(a.Value, values, a.Span);
-                    break;
-                case BoundReturn r:
-                    result = r.Value is null ? 0L : ComptimeExpression(r.Value, values, r.Span);
-                    return true;
-                case BoundIf branch:
-                    if (ComptimeTruth(ComptimeExpression(branch.Condition, values, branch.Span)))
-                    {
-                        if (ComptimeStatements(branch.Body.Statements, values, ref result, ref budget))
-                            return true;
-                    }
-                    else if (branch.Alternative is { } alt)
-                    {
-                        if (ComptimeStatements(alt is BoundBlock other ? other.Statements : [alt], values, ref result, ref budget))
-                            return true;
-                    }
-                    break;
-                case BoundWhile loop:
-                    while (ComptimeTruth(ComptimeExpression(loop.Condition, values, loop.Span)))
-                    {
-                        if (ComptimeStatements(loop.Body.Statements, values, ref result, ref budget))
-                            return true;
-                    }
-                    break;
-                case BoundBlock block:
-                    if (ComptimeStatements(block.Statements, values, ref result, ref budget))
-                        return true;
-                    break;
-                default:
-                    throw new InvalidOperationException("unsupported statement in comptime function");
-            }
+            var evaluator = new ComptimeEvaluator();
+            return evaluator.EvaluateExpression(inner).ToBoundExpression(BoundSpan.From(expr.Keyword));
         }
-        return false;
-    }
-
-    private static object? ComptimeExpression(BoundExpression expression, Dictionary<BoundVariable, object?> values, BoundSpan site) => expression switch
-    {
-        BoundInteger i => i.Type.IsBoolean ? i.Value != 0 : i.Value,
-        BoundReal r => r.Value,
-        BoundVariablePlace p when values.TryGetValue(p.Variable, out var value) => value,
-        BoundConversion c => ComptimeConversion(c, values, site),
-        BoundNegation n => ComptimeExpression(n.Operand, values, site) switch
+        catch (Exception ex) when (ex is not CompilationException)
         {
-            long l => checked(-l),
-            double d => -d,
-            float f => -f,
-            var other => -Convert.ToDouble(other, CultureInfo.InvariantCulture),
-        },
-        BoundLogicalNot n => !ComptimeTruth(ComptimeExpression(n.Operand, values, site)),
-        BoundBitwiseNot n => ~Convert.ToInt64(ComptimeExpression(n.Operand, values, site), CultureInfo.InvariantCulture),
-        BoundBinary b => ComptimeBinary(b, values),
-        _ => throw new InvalidOperationException("unsupported expression in comptime function")
-    };
-
-    private static object? ComptimeConversion(BoundConversion conversion, Dictionary<BoundVariable, object?> values, BoundSpan site)
-    {
-        var value = ComptimeExpression(conversion.Operand, values, site);
-        if (conversion.TargetType.IsBoolean)
-            return ComptimeTruth(value);
-        if (conversion.TargetType.IsFloatingPoint)
-            return Convert.ToDouble(value, CultureInfo.InvariantCulture);
-        if (conversion.TargetType.IsInteger)
-            return Convert.ToInt64(value, CultureInfo.InvariantCulture);
-        return value;
+            throw Error(expr.Keyword, $"comptime evaluation failed: {ex.Message}");
+        }
     }
 
-    private static object ComptimeBinary(BoundBinary b, Dictionary<BoundVariable, object?> values)
+    private BoundExpression BindComptimeBlock(ComptimeBlockSyntax block, RoutineScope scope, int depth, KernType? expectedType)
     {
-        if (b.Operator == BoundBinaryOperator.LogicalAnd)
-            return ComptimeTruth(ComptimeExpression(b.Left, values, b.Span)) &&
-                   ComptimeTruth(ComptimeExpression(b.Right, values, b.Span));
-        if (b.Operator == BoundBinaryOperator.LogicalOr)
-            return ComptimeTruth(ComptimeExpression(b.Left, values, b.Span)) ||
-                   ComptimeTruth(ComptimeExpression(b.Right, values, b.Span));
-
-        dynamic left = ComptimeExpression(b.Left, values, b.Span)!;
-        dynamic right = ComptimeExpression(b.Right, values, b.Span)!;
-        return b.Operator switch
+        var boundBlock = BindValueBlock(block.Body, scope, expectedType);
+        try
         {
-            BoundBinaryOperator.Add => left + right,
-            BoundBinaryOperator.Subtract => left - right,
-            BoundBinaryOperator.Multiply => left * right,
-            BoundBinaryOperator.Divide => left / right,
-            BoundBinaryOperator.Remainder => left % right,
-            BoundBinaryOperator.Equal => left == right,
-            BoundBinaryOperator.NotEqual => left != right,
-            BoundBinaryOperator.Less => left < right,
-            BoundBinaryOperator.LessOrEqual => left <= right,
-            BoundBinaryOperator.Greater => left > right,
-            BoundBinaryOperator.GreaterOrEqual => left >= right,
-            BoundBinaryOperator.BitwiseAnd => left & right,
-            BoundBinaryOperator.BitwiseOr => left | right,
-            BoundBinaryOperator.BitwiseXor => left ^ right,
-            BoundBinaryOperator.ShiftLeft => left << (int)right,
-            BoundBinaryOperator.ShiftRight => left >> (int)right,
-            _ => throw new InvalidOperationException("unsupported comptime operator")
-        };
+            var evaluator = new ComptimeEvaluator();
+            var temp = new BoundRoutine($"__comptime_{block.Keyword.Position.Line}_{block.Keyword.Position.Column}",
+                null, [], boundBlock.Value?.Type ?? KernType.Void, MemberVisibility.Private, BoundSpan.From(block.Keyword))
+            {
+                Body = boundBlock.Value is null
+                    ? boundBlock.Block.Statements
+                    : boundBlock.Block.Statements.Append(new BoundReturn(boundBlock.Value, boundBlock.Value.Span)).ToArray(),
+            };
+            var call = new BoundCall(temp, null, [], BoundSpan.From(block.Keyword));
+            return evaluator.EvaluateCall(call).ToBoundExpression(BoundSpan.From(block.Keyword));
+        }
+        catch (Exception ex) when (ex is not CompilationException)
+        {
+            throw Error(block.Keyword, $"comptime evaluation failed: {ex.Message}");
+        }
     }
 
-    private static bool ComptimeTruth(object? value) => value is bool b ? b : Convert.ToInt64(value, CultureInfo.InvariantCulture) != 0;
+    private BoundExpression BindComptimeAssert(ComptimeAssertSyntax assertSyntax, RoutineScope scope, int depth)
+    {
+        if (assertSyntax.Arguments.Count is < 1 or > 2)
+            throw Error(assertSyntax.Keyword, "comptime assert expects 1 or 2 arguments: (condition[, message]).");
+        var cond = BindExpression(assertSyntax.Arguments[0], scope, depth + 1, KernType.Boolean);
+        cond = RequireType(assertSyntax.Keyword, KernType.Boolean, cond, "comptime assert condition");
+        string? message = null;
+        if (assertSyntax.Arguments.Count == 2)
+        {
+            var msgExpr = BindExpression(assertSyntax.Arguments[1], scope, depth + 1, KernType.String);
+            if (new ComptimeEvaluator().EvaluateExpression(msgExpr) is ComptimeString s)
+                message = s.Value;
+        }
+        try
+        {
+            var result = new ComptimeEvaluator().EvaluateExpression(cond);
+            if (!ComptimeEvaluator.ToBool(result))
+                throw Error(assertSyntax.Keyword, message is null ? "comptime assertion failed." : $"comptime assertion failed: {message}");
+        }
+        catch (Exception ex) when (ex is not CompilationException)
+        {
+            throw Error(assertSyntax.Keyword, $"comptime assert failed: {ex.Message}");
+        }
+        return new BoundInteger(1, KernType.Boolean, BoundSpan.From(assertSyntax.Keyword));
+    }
 
     private BoundExpression BindInvocation(InvocationSyntax call, RoutineScope scope, int depth)
     {
@@ -2309,7 +2303,6 @@ public sealed partial class KernBinder
 
         var callSyntax = (CallSyntax)call;
         var name = callSyntax.Callee;
-        var explicitTypeArgs = ResolveOptionalTypeArguments(callSyntax.TypeArguments, scope.File);
 
         if (!name.IsQualified)
         {
@@ -2325,10 +2318,16 @@ public sealed partial class KernBinder
             var funcCandidates = CollectUnqualifiedFunctions(name.First, scope.File);
             if (funcCandidates.Count > 0)
             {
+                if (funcCandidates.Count == 1 && funcCandidates[0].IsValueGenericTemplate)
+                {
+                    var specCall = SpecializeFunctionCall(funcCandidates[0], callSyntax.TypeArguments, call.Arguments, scope, depth, name.First);
+                    return specCall.Method.IsComptime && !scope.Routine.IsComptime ? EvaluateComptimeCall(specCall, name.First) : specCall;
+                }
+                var explicitArgs = ResolveOptionalTypeArguments(callSyntax.TypeArguments, scope.File);
                 var (selected, args, retType, inferredTypeArgs) = BindKernOverloadWithGenerics(
-                    funcCandidates, call.Arguments, explicitTypeArgs, span, scope, depth, EmptyTypeMap, false, name.First.Text);
+                    funcCandidates, call.Arguments, explicitArgs, span, scope, depth, EmptyTypeMap, false, name.First.Text);
                 var boundCall = new BoundCall(selected, null, args, span, retType, inferredTypeArgs);
-                return selected.IsComptime ? EvaluateComptimeCall(boundCall, name.First) : boundCall;
+                return selected.IsComptime && !scope.Routine.IsComptime ? EvaluateComptimeCall(boundCall, name.First) : boundCall;
             }
 
             if (name.First.Text != "print")
@@ -2360,6 +2359,7 @@ public sealed partial class KernBinder
             return new BoundClrCall(method, method.DeclaringType!, null, [finalArg], KernType.Void, span);
         }
 
+        var explicitTypeArgs = ResolveOptionalTypeArguments(callSyntax.TypeArguments, scope.File);
         var methodName = name.Suffix[^1];
         if (scope.Names.Find(name.First.Text) is not null || name.First.Text == "self")
             return BindInstanceCall(call, methodName, BindName(name, scope, name.Suffix.Count - 1), callSyntax.TypeArguments, scope, depth);
@@ -3567,6 +3567,32 @@ public sealed partial class KernBinder
         return converted;
     }
 
+    private BoundExpression BindStructLiteral(StructLiteralSyntax literal, RoutineScope scope, int depth)
+    {
+        var type = ResolveType(literal.Type, scope.File);
+        if (type.Aggregate is not { IsStruct: true } aggregate)
+            throw Error(literal.OpenBrace, $"Struct literal requires a Kern struct type, got '{type}'.");
+
+        var scopeInfo = aggregateScopes[aggregate];
+        var typeMap = BuildTypeMap(aggregate.TypeParameters, type.GenericArguments);
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var boundFields = new List<BoundFieldInit>();
+        foreach (var init in literal.Fields)
+        {
+            if (!seen.Add(init.Name.Text))
+                throw Error(init.Name, $"Duplicate field initializer '{init.Name.Text}'.");
+            if (!scopeInfo.Fields.TryGetValue(init.Name.Text, out var field) || field.IsStatic)
+                throw Error(init.Name, $"Struct '{type}' has no instance field '{init.Name.Text}'.");
+            CheckAccess(init.Name, "Field", field.Visibility, aggregate, scope.Routine.Owner, scope.Routine.Owner);
+            var fieldType = field.Type.Substitute(typeMap);
+            var value = BindExpression(init.Value, scope, depth + 1, fieldType);
+            value = RequireType(init.Name, fieldType, value, "Field");
+            boundFields.Add(new BoundFieldInit(field, value, BoundSpan.From(init.Name)));
+        }
+
+        return new BoundStructLiteral(type, aggregate, boundFields, BoundSpan.From(literal.OpenBrace));
+    }
+
     private BoundExpression BindExpression(ExpressionSyntax expression, RoutineScope scope, int depth = 0, KernType? expectedType = null)
     {
         var token = expression.Token;
@@ -3620,6 +3646,14 @@ public sealed partial class KernBinder
                 return BindFieldAccess(field, scope, depth);
             case IndexSyntax index:
                 return BindIndex(index, scope, depth);
+            case ComptimeExpressionSyntax comptimeExpr:
+                return BindComptimeExpression(comptimeExpr, scope, depth, expectedType);
+            case ComptimeBlockSyntax comptimeBlock:
+                return BindComptimeBlock(comptimeBlock, scope, depth, expectedType);
+            case ComptimeAssertSyntax comptimeAssert:
+                return BindComptimeAssert(comptimeAssert, scope, depth);
+            case StructLiteralSyntax structLiteral:
+                return BindStructLiteral(structLiteral, scope, depth);
             case NewArraySyntax array:
             {
                 var element = ResolveTypeName(array.Element, array.TypeArguments, scope.File);
@@ -4147,6 +4181,26 @@ public sealed partial class KernBinder
             throw Error(site, $"Ref or byref-like type '{type}' cannot be used as a generic type argument.");
     }
 
+    private int EvaluateFixedArrayLength(ExpressionSyntax lengthExpr, FileContext file)
+    {
+        try
+        {
+            var dummy = new BoundRoutine("__fixed_array_len", null, [], new KernType(PrimitiveTypeCode.Int32),
+                MemberVisibility.Private, BoundSpan.From(lengthExpr.Token));
+            var scope = new RoutineScope(dummy, file);
+            var bound = BindExpression(lengthExpr, scope);
+            var value = new ComptimeEvaluator().EvaluateExpression(bound);
+            var length = ComptimeEvaluator.ToLong(value);
+            if (length <= 0 || length > int.MaxValue)
+                throw Error(lengthExpr.Token, $"Fixed-size array length must be a positive 32-bit integer, got {length}.");
+            return (int)length;
+        }
+        catch (Exception ex) when (ex is not CompilationException)
+        {
+            throw Error(lengthExpr.Token, $"Fixed-size array length must be a compile-time constant integer: {ex.Message}");
+        }
+    }
+
     private KernType ResolveType(TypeSyntax type, FileContext file, bool allowRefAndByRefLike = false)
     {
         KernType result;
@@ -4181,9 +4235,20 @@ public sealed partial class KernBinder
         {
             if (result.IsByRef || result.IsByRefLike)
                 throw Error(type.Name.First, $"Ref or byref-like type '{result}' cannot be used as an array element.");
-            result = type.ArrayLayers is { } layers
-                ? result.WithNullability(type.ElementIsNullable).WithArrayLayers(layers)
-                : result.WithArrayDepth(type.ArrayDepth, type.IsNullable, type.ElementIsNullable);
+            if (type.ArrayLayers is { Count: 1 } single && single[0].FixedLength is { } fixedLenExpr)
+            {
+                var length = EvaluateFixedArrayLength(fixedLenExpr, file);
+                if (result.IsByRef || result.IsByRefLike)
+                    throw Error(type.Name.First, $"Ref or byref-like type '{result}' cannot be used as a fixed-size array element.");
+                monomorphizer.GetOrAddInlineArray(result, length);
+                result = result.WithFixedArrayLength(length);
+            }
+            else
+            {
+                result = type.ArrayLayers is { } layers
+                    ? result.WithNullability(type.ElementIsNullable).WithArrayLayers(layers)
+                    : result.WithArrayDepth(type.ArrayDepth, type.IsNullable, type.ElementIsNullable);
+            }
         }
         else if (type.IsNullable)
         {
@@ -4203,6 +4268,10 @@ public sealed partial class KernBinder
 
     private KernType ResolveTypeName(QualifiedName name, IReadOnlyList<TypeSyntax>? typeArgs, FileContext file)
     {
+        if (!name.IsQualified && (typeArgs is null || typeArgs.Count == 0) && ambientTypeMap is not null &&
+            ambientTypeMap.TryGetValue(name.First.Text, out var ambientType))
+            return ambientType;
+
         if (!name.IsQualified && (typeArgs is null || typeArgs.Count == 0) && FindActiveTypeParameter(name.First.Text) is { } tp)
             return new KernType(default, typeParameter: tp);
 
@@ -4293,6 +4362,9 @@ public sealed partial class KernBinder
 
         if (raw is null)
             return null;
+
+        if (raw.Value.Aggregate is { IsValueGenericTemplate: true } templateAgg)
+            return SpecializeAggregate(templateAgg, typeArgs, file, name.First);
 
         var expectedParams = raw.Value.Aggregate?.TypeParameters ?? raw.Value.Interface?.TypeParameters ?? [];
         var provided = typeArgs?.Count ?? 0;

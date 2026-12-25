@@ -1,0 +1,55 @@
+module RedesignDemo
+
+public struct Point {
+    public x: i64
+    public y: i64
+
+    public fn add(other: Point): Point {
+        return Point { x: self.x + other.x, y: self.y + other.y }
+    }
+}
+
+public fn (self: Point) sum(): i64 {
+    return self.x + self.y
+}
+
+comptime fn make_sum(n: i64): i64 {
+    var p = Point { x: 0, y: 0 }
+    var i: i64 = 1
+    while i <= n {
+        p = Point { x: p.x + i, y: p.y + i * 2 }
+        i += 1
+    }
+    return p.x + p.y
+}
+
+comptime fn fib(n: i64): i64 {
+    if n <= 1 {
+        return n
+    }
+    return fib(n - 1) + fib(n - 2)
+}
+
+fn main() {
+    comptime assert(make_sum(4) == 30, "sum must equal 30")
+    comptime assert(fib(7) == 13, "fib(7) must equal 13")
+
+    const s = make_sum(5)
+    const f = comptime {
+        var acc: i64 = 0
+        var k: i64 = 1
+        while k <= 6 {
+            acc += k
+            k += 1
+        }
+        acc
+    }
+
+    var a = Point { x: 3, y: 4 }
+    var b = Point { x: 10, y: 20 }
+    var c = a.add(b)
+
+    print(s)
+    print(f)
+    print(c.sum())
+}

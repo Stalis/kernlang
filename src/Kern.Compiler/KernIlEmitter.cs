@@ -8,6 +8,8 @@ public sealed partial class KernIlEmitter : IlEmitter
 {
     private readonly Dictionary<BoundRoutine, MethodDefinitionHandle> methods = new();
     private readonly Dictionary<BoundAggregate, TypeDefinitionHandle> types = new();
+    private readonly Dictionary<(KernType ElementType, int Length), TypeDefinitionHandle> inlineArrayTypes = new();
+    private readonly Dictionary<(KernType ElementType, int Length), FieldDefinitionHandle> inlineArrayFields = new();
     private readonly Dictionary<BoundEnum, TypeDefinitionHandle> enumTypes = new();
     private readonly Dictionary<BoundInterface, TypeDefinitionHandle> interfaceTypes = new();
     private readonly Dictionary<BoundField, FieldDefinitionHandle> fields = new();
@@ -51,6 +53,9 @@ public sealed partial class KernIlEmitter : IlEmitter
 
         PlanClosures(modules);
 
+        bool ShouldEmitModuleFunction(BoundRoutine function) =>
+            !lambdaEnvironments.ContainsKey(function) && !function.IsComptime && !function.IsValueGenericTemplate;
+
         // Reserve TypeDef and MethodDef rows in exact emission order, including forward references.
         var nextType = 0;
         var nextMethod = 1;
@@ -62,10 +67,10 @@ public sealed partial class KernIlEmitter : IlEmitter
                    module.Enums.Any(t => t.Name == "Module") ||
                    module.Interfaces.Any(t => t.Name == "Module") ? "__Module" : "Module");
             var ns = module.Name is null ? (library ? "Kern" : null) : module.Name;
-            var isPublic = module.Functions.Any(function => function.Visibility == MemberVisibility.Public);
+            var isPublic = module.Functions.Any(function => function.Visibility == MemberVisibility.Public && ShouldEmitModuleFunction(function));
             moduleTypes.Add(module, (ns, typeName, isPublic));
             nextType++;
-            foreach (var function in module.Functions.Where(function => !lambdaEnvironments.ContainsKey(function)))
+            foreach (var function in module.Functions.Where(ShouldEmitModuleFunction))
                 methods.Add(function, MetadataTokens.MethodDefinitionHandle(nextMethod++));
         }
 
@@ -73,6 +78,8 @@ public sealed partial class KernIlEmitter : IlEmitter
         {
             foreach (var type in module.Aggregates)
             {
+                if (type.IsValueGenericTemplate)
+                    continue;
                 types.Add(type, GetNextTypeDefinition(nextType++));
                 var ctors = type.Constructors.Count > 0 ? type.Constructors : [type.Constructor];
                 foreach (var ctor in ctors)
@@ -89,6 +96,11 @@ public sealed partial class KernIlEmitter : IlEmitter
         }
 
         var firstInterfaceMethod = nextMethod;
+        foreach (var inlineArr in program.InlineArrays)
+        {
+            inlineArrayTypes[(inlineArr.ElementType, inlineArr.Length)] = GetNextTypeDefinition(nextType++);
+        }
+
         foreach (var module in modules)
         {
             foreach (var contract in module.Interfaces)
@@ -112,13 +124,15 @@ public sealed partial class KernIlEmitter : IlEmitter
                 MetadataTokens.FieldDefinitionHandle(firstField));
             if (module.Functions.Any(f => f.IsExtension))
                 RecordExtensionAttribute(moduleHandle);
-            methodCursor += module.Functions.Count(function => !lambdaEnvironments.ContainsKey(function));
+            methodCursor += module.Functions.Count(ShouldEmitModuleFunction);
         }
 
         foreach (var module in modules)
         {
             foreach (var type in module.Aggregates)
             {
+                if (type.IsValueGenericTemplate)
+                    continue;
                 EntityHandle baseHandle = type.BaseType is { IsGenericInstance: true } bt
                     ? GetTypeToken(bt)
                     : type.BaseClass is { } parent
@@ -140,6 +154,8 @@ public sealed partial class KernIlEmitter : IlEmitter
         {
             foreach (var type in module.Aggregates)
             {
+                if (type.IsValueGenericTemplate)
+                    continue;
                 foreach (var field in type.Fields)
                 {
                     var access = field.Visibility switch
@@ -179,6 +195,18 @@ public sealed partial class KernIlEmitter : IlEmitter
         }
 
         var interfaceMethodRow = firstInterfaceMethod;
+        foreach (var inlineArr in program.InlineArrays)
+        {
+            var inlineHandle = DefineAggregate(inlineArr.Name, MetadataTokens.MethodDefinitionHandle(firstInterfaceMethod),
+                MetadataTokens.FieldDefinitionHandle(firstField), default, isStruct: true, isPublic: false,
+                @namespace: null, DeclarationModifiers.None);
+            inlineArrayTypes[(inlineArr.ElementType, inlineArr.Length)] = inlineHandle;
+            RecordInlineArrayAttribute(inlineHandle, inlineArr.Length);
+            inlineArrayFields[(inlineArr.ElementType, inlineArr.Length)] =
+                DefineField("_element0", ToSlot(inlineArr.ElementType), FieldAttributes.Assembly);
+            firstField += 1;
+        }
+
         foreach (var module in modules)
         {
             foreach (var contract in module.Interfaces)
@@ -197,6 +225,8 @@ public sealed partial class KernIlEmitter : IlEmitter
         {
             foreach (var type in module.Aggregates)
             {
+                if (type.IsValueGenericTemplate)
+                    continue;
                 var impls = new List<EntityHandle>();
                 if (type.InterfaceTypes.Count > 0)
                 {
@@ -226,7 +256,7 @@ public sealed partial class KernIlEmitter : IlEmitter
 
         foreach (var module in modules)
         {
-            foreach (var function in module.Functions.Where(function => !lambdaEnvironments.ContainsKey(function)))
+            foreach (var function in module.Functions.Where(ShouldEmitModuleFunction))
                 EmitRoutine(function);
         }
 
@@ -234,6 +264,8 @@ public sealed partial class KernIlEmitter : IlEmitter
         {
             foreach (var type in module.Aggregates)
             {
+                if (type.IsValueGenericTemplate)
+                    continue;
                 var ctors = type.Constructors.Count > 0 ? type.Constructors : [type.Constructor];
                 foreach (var ctor in ctors)
                     EmitRoutine(ctor);
@@ -262,6 +294,9 @@ public sealed partial class KernIlEmitter : IlEmitter
 
         EmitClosureRoutines();
         EmitDeclarationMetadata(program, modules);
+        if (ComptimeMetadata.Serialize(program) is { } comptimeBlob)
+            AddEmbeddedResource(ComptimeMetadata.ResourceName, comptimeBlob);
+
         return BuildAssembly(program.EntryPoint is { } entryPoint ? methods[entryPoint] : default, assemblyName, symbols);
     }
 
@@ -700,6 +735,14 @@ public sealed partial class KernIlEmitter : IlEmitter
                 il.Token(ReferenceField(clrField.Field, clrReceiverSlot));
                 return clrReceiverStack;
             case BoundAssignment { Target: BoundIndex element } assignment:
+                if (element.Receiver.Type.IsFixedArray)
+                {
+                    var addrStack = EmitFixedArrayElementAddress(il, element, locals);
+                    var valStack = EmitExpression(il, assignment.Value, locals);
+                    il.OpCode(ILOpCode.Stobj);
+                    il.Token(GetTypeToken(element.Type));
+                    return Math.Max(addrStack, 1 + valStack);
+                }
                 var indexStack = EmitOperands(il, [new Operand(element.Receiver), new Operand(element.Index, OperandKind.ArrayInteger),
                     new Operand(assignment.Value)], locals);
                 il.OpCode(ILOpCode.Stelem);
@@ -1000,6 +1043,28 @@ public sealed partial class KernIlEmitter : IlEmitter
                 return Math.Max(booleanStack, 2);
             case BoundBinary binary:
                 return EmitBinary(il, binary, locals);
+            case BoundStructLiteral literal:
+            {
+                var slot = locals.Count;
+                locals.Add(ToSlot(literal.Type));
+                il.LoadLocalAddress(slot);
+                il.OpCode(ILOpCode.Initobj);
+                il.Token(GetTypeToken(literal.Type));
+                var maxStack = 1;
+                foreach (var init in literal.Fields)
+                {
+                    il.LoadLocalAddress(slot);
+                    var valueStack = EmitExpression(il, init.Value, locals);
+                    il.OpCode(ILOpCode.Stfld);
+                    if (literal.Type.IsGenericInstance)
+                        il.Token(ReferenceFieldOnTypeSpec(ToSlot(literal.Type), init.Field.Name, ToSlot(init.Field.Type)));
+                    else
+                        il.Token(fields[init.Field]);
+                    maxStack = Math.Max(maxStack, 1 + valueStack);
+                }
+                il.LoadLocal(slot);
+                return maxStack;
+            }
             case BoundNew creation:
             {
                 var ctor = creation.Constructor ?? creation.Aggregate.Constructor;
@@ -1603,8 +1668,33 @@ public sealed partial class KernIlEmitter : IlEmitter
     private int EmitIndexInputs(InstructionEncoder il, BoundIndex element, List<SlotType> locals) =>
         EmitOperands(il, [new Operand(element.Receiver), new Operand(element.Index, OperandKind.ArrayInteger)], locals);
 
+    private int EmitFixedArrayElementAddress(InstructionEncoder il, BoundIndex element, List<SlotType> locals)
+    {
+        var key = (element.Receiver.Type.LeafType.WithoutConst.WithoutByRef, element.Receiver.Type.FixedArrayLength);
+        var recvStack = EmitStructReceiver(il, element.Receiver, locals);
+        il.OpCode(ILOpCode.Ldflda);
+        il.Token(inlineArrayFields[key]);
+        var idxStack = EmitExpression(il, element.Index, locals);
+        il.OpCode(ILOpCode.Conv_i);
+        il.OpCode(ILOpCode.Sizeof);
+        il.Token(GetTypeToken(element.Type));
+        il.OpCode(ILOpCode.Mul);
+        il.OpCode(ILOpCode.Add);
+        return Math.Max(recvStack, 1 + Math.Max(idxStack, 2));
+    }
+
     private int EmitIndex(InstructionEncoder il, BoundIndex element, List<SlotType> locals, ILOpCode opcode)
     {
+        if (element.Receiver.Type.IsFixedArray)
+        {
+            var stackAddr = EmitFixedArrayElementAddress(il, element, locals);
+            if (opcode == ILOpCode.Ldelem)
+            {
+                il.OpCode(ILOpCode.Ldobj);
+                il.Token(GetTypeToken(element.Type));
+            }
+            return stackAddr;
+        }
         var stack = EmitIndexInputs(il, element, locals);
         il.OpCode(opcode);
         il.Token(GetTypeToken(element.Type));
@@ -1848,6 +1938,13 @@ public sealed partial class KernIlEmitter : IlEmitter
             genArgs = new SlotType[leaf.GenericArguments.Count];
             for (var i = 0; i < leaf.GenericArguments.Count; i++)
                 genArgs[i] = ToSlot(leaf.GenericArguments[i]);
+        }
+
+        if (type.IsFixedArray)
+        {
+            var key = (type.LeafType.WithoutConst.WithoutByRef, type.FixedArrayLength);
+            if (inlineArrayTypes.TryGetValue(key, out var inlineHandle))
+                return new SlotType(default, inlineHandle, IsValueType: true, ArrayDepth: 0, IsNullableValueType: false, IsByRef: isByRef);
         }
 
         if (leaf.TypeParameter is { } tp)

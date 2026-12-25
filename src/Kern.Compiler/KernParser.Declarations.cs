@@ -93,7 +93,8 @@ public sealed partial class KernParser
             Expect(TokenKind.RightParenthesis, ")");
         }
         var name = Expect(TokenKind.Identifier);
-        var typeParams = ParseOptionalTypeParameters();
+        var genericParams = ParseGenericParameters(allowVariance: false);
+        var typeParams = genericParams.Where(p => !p.IsConst).Select(p => p.Name).ToArray();
         var parameters = ParseParameters();
         var (type, returnAttributes) = ParseReturnType();
         var constraints = ParseWhereConstraints();
@@ -104,6 +105,7 @@ public sealed partial class KernParser
             Modifiers = modifiers,
             Attributes = attributes,
             ReturnAttributes = returnAttributes,
+            GenericParameters = genericParams,
         };
     }
 
@@ -122,7 +124,8 @@ public sealed partial class KernParser
     {
         CheckModifiers(modifiers, isStruct ? DeclarationModifiers.Readonly : DeclarationModifiers.Abstract | DeclarationModifiers.Sealed);
         var name = Expect(TokenKind.Identifier);
-        var typeParams = ParseOptionalTypeParameters();
+        var genericParams = ParseGenericParameters(allowVariance: false);
+        var typeParams = genericParams.Where(p => !p.IsConst).Select(p => p.Name).ToArray();
         var bases = ParseBases();
         var constraints = ParseWhereConstraints();
         Expect(TokenKind.LeftBrace, "{");
@@ -136,71 +139,30 @@ public sealed partial class KernParser
             var memberAttributes = ParseAttributes();
             var explicitVisibility = ParseVisibility();
             var access = explicitVisibility ?? MemberVisibility.Private;
-            var memberModifiers = ParseModifiers(DeclarationModifiers.Static | DeclarationModifiers.Abstract |
-                DeclarationModifiers.Sealed | DeclarationModifiers.Extern);
-            var dispatch = TryRead(TokenKind.Keyword, "virtual") ? MethodDispatch.Virtual
-                : TryRead(TokenKind.Keyword, "override") ? MethodDispatch.Override : MethodDispatch.NonVirtual;
+            var memberModifiers = ParseModifiers(DeclarationModifiers.Static | DeclarationModifiers.Extern);
+            if (Peek() is { Kind: TokenKind.Keyword, Text: "virtual" or "override" } dispatchKw)
+                throw Error(dispatchKw, $"'{dispatchKw.Text}' is not supported; use 'struct' methods or 'interface' contracts.");
             var isConst = TryRead(TokenKind.Keyword, "const");
             if (TryRead(TokenKind.Keyword, "fn"))
             {
-                methods.Add(ParseMethod(access, dispatch, isConst, memberModifiers, memberAttributes));
+                methods.Add(ParseMethod(access, MethodDispatch.NonVirtual, isConst, memberModifiers, memberAttributes));
                 continue;
             }
             if (Peek() is { Kind: TokenKind.Keyword, Text: "operator" } operatorKeyword)
-            {
-                Read();
-                if (!memberModifiers.HasFlag(DeclarationModifiers.Static))
-                    throw Error(operatorKeyword, "An operator declaration requires static.");
-                var op = Expect(TokenKind.Operator);
-                methods.Add(ParseMethodTail(op, access, dispatch, isConst, memberModifiers, memberAttributes) with { IsOperator = true });
-                continue;
-            }
-            if (dispatch != MethodDispatch.NonVirtual)
-                throw Unexpected("'fn'");
+                throw Error(operatorKeyword, "Operator declarations are not supported.");
             if (TryReadSelf(out var self))
-            {
-                Expect(TokenKind.LeftBracket, "[");
-                var indices = new List<ParameterSyntax>();
-                do
-                    indices.Add(ParseParameter());
-                while (TryRead(TokenKind.Comma) && Peek() is not { Kind: TokenKind.RightBracket });
-                Expect(TokenKind.RightBracket, "]");
-                Expect(TokenKind.Colon, ":");
-                properties.Add(ParseProperty(self, ParseType(), access, indices, memberModifiers, memberAttributes));
-                continue;
-            }
+                throw Error(self, "Indexer declarations are not supported.");
 
             if (Peek() is { Kind: TokenKind.Keyword, Text: "init" } old)
-                throw Error(old, $"Use '{name.Text}(...)' to declare a constructor.");
+                throw Error(old, "Constructors are not supported; use struct literals 'Type { field: value }' or a factory function.");
             var member = Expect(TokenKind.Identifier);
             if (Peek() is { Kind: TokenKind.LeftParenthesis })
-            {
-                if (member.Text != name.Text)
-                    throw Error(member, $"A constructor must be named '{name.Text}'.");
-                if (isConst)
-                    throw Error(member, "A constructor cannot be const.");
-                CheckModifiers(memberModifiers, DeclarationModifiers.Static);
-                var ctor = ParseConstructor(member, access, memberModifiers, memberAttributes);
-                if (memberModifiers == DeclarationModifiers.Static)
-                {
-                    if (explicitVisibility is not null || staticConstructor is not null)
-                        throw Error(member, "A type may declare one static constructor without a visibility modifier.");
-                    staticConstructor = ctor;
-                }
-                else
-                    constructors.Add(ctor);
-                continue;
-            }
+                throw Error(member, "Constructors are not supported; use struct literals 'Type { field: value }' or a factory function.");
 
             Expect(TokenKind.Colon, ":");
             var type = ParseType();
             if (Peek() is { Kind: TokenKind.LeftBrace })
-            {
-                if (isConst)
-                    throw Error(member, "Use const on a method or field.");
-                properties.Add(ParseProperty(member, type, access, [], memberModifiers, memberAttributes));
-                continue;
-            }
+                throw Error(member, "Property declarations are not supported; use fields or getter/setter methods.");
 
             CheckModifiers(memberModifiers, DeclarationModifiers.Static);
             ExpressionSyntax? initializer = null;
@@ -219,7 +181,7 @@ public sealed partial class KernParser
             typeParams, constraints, isRefStruct, constructors)
         {
             Visibility = visibility, Modifiers = modifiers, Attributes = attributes, Properties = properties,
-            StaticConstructor = staticConstructor,
+            StaticConstructor = staticConstructor, GenericParameters = genericParams,
         };
     }
 
@@ -345,6 +307,14 @@ public sealed partial class KernParser
         var parameters = new List<GenericParameterSyntax>();
         do
         {
+            if (TryRead(TokenKind.Keyword, "const"))
+            {
+                var constName = Expect(TokenKind.Identifier);
+                Expect(TokenKind.Colon, ":");
+                var valueType = ParseType();
+                parameters.Add(new GenericParameterSyntax(constName, Variance.Invariant, IsConst: true, ValueType: valueType));
+                continue;
+            }
             var variance = Variance.Invariant;
             if (allowVariance && Peek() is { Kind: TokenKind.Keyword, Text: "in" or "out" } token)
             {
@@ -369,7 +339,7 @@ public sealed partial class KernParser
             return canStart;
         }
         return Peek() is { Kind: TokenKind.Identifier or TokenKind.LeftParenthesis } or
-            { Kind: TokenKind.Keyword, Text: "class" or "struct" or "new" or "ref" };
+            { Kind: TokenKind.Keyword, Text: "class" or "struct" or "new" };
     }
 
     private IReadOnlyList<ParameterSyntax> ParseParameters() =>

@@ -1,27 +1,40 @@
 # Declarations and Modules
 
-A file can start with `module A.B`, followed by imports and declarations. Imports use `import A.B` or `import A.B as Alias`. Aliased Kern imports resolve through the alias. Compilation may include multiple source files and modules.
+A file can start with `module A.B`, followed by imports and declarations. Imports use `import A.B` or `import A.B as Alias`. Compilation may include multiple source files and modules, and automatically loads `Kern.Comptime` templates embedded in referenced `.dll` assemblies.
 
 ```kern
 module Example
 
 public fn answer(): i32 { return 42 }
 
-public class Counter {
-    private value: i32
-    public Counter(value: i32) { self.value = value }
+public struct Counter {
+    public value: i32
     public fn read(): i32 { return self.value }
 }
+
+public fn (self: Counter) doubled(): i32 { return self.value * 2 }
 ```
 
-Top-level types, functions, and extension functions default to `internal`; `public` exports them to another assembly. Members default to `private`, with `public`, `protected`, and `internal` available where applicable. A type with no declared constructor receives a public parameterless constructor. Explicit constructors use the enclosing type name, can have access modifiers and parameters, and can chain with `: base(...)`. `init(...)` produces a migration diagnostic. A method named like its type still uses `fn`.
+Top-level types, functions, and extension functions default to `internal`; `public` exports them to another assembly. Members default to `private`, with `public`, `protected`, and `internal` available where applicable.
 
 Executable compilation requires one parameterless `fn main()` without a return type. A library does not require an entry point. Free functions are emitted on a static CLR module container. Extension declarations use `fn (self: T) name(...)`.
 
-## Types and members
+## Supported user-defined declarations
 
-A class can inherit one base class and implement interfaces. Methods can use `virtual` or `override`. `abstract`, `sealed`, and `static` apply to supported declarations, and a static constructor is written `static TypeName() { ... }`. `readonly struct` gives its instance methods const behavior.
+- `struct` (value type): fields (`name: Type` or `name: Type = expr`) and methods (`fn name(...)`). Initialized with struct literals (`Point { x: 1, y: 2 }` or `Point {}`) or regular factory functions.
+- `enum` (optional integer backing type, e.g. `enum Flags: u8 { None = 0, Read = 1 }`).
+- `interface` (with optional `in`/`out` variance on generic parameters).
+- `fn` (free functions, `comptime fn`, extension functions, value-generic `fn foo<T, const N: i32>`).
 
-Properties use `name: Type { get; set; }` or accessor bodies. An accessor may narrow visibility. Indexers use `self[index: i32]: Type { ... }`. Explicit interface implementation uses `fn IFace.Method(...) { ... }`. Operators use `public static operator +(a: T, b: T): T { ... }`.
+## Removed C#-style declarations
 
-An interface may declare `in` and `out` generic parameters. An enum can specify its storage type, for example `enum Flags: u8 { None = 0, Read = 1 }`. See [CLR Interop](../guide/clr-interop.md) for attributes, P/Invoke, and events.
+The following are rejected with explicit diagnostics and must not be declared in Kern source (though CLR types that expose them can still be consumed):
+- `class`, `ref struct`, `virtual`/`override`, `abstract`/`sealed` types
+- constructors (`TypeName(...)`, `init(...)`, `: base(...)`, static constructors)
+- properties (`name: Type { get; set; }`) and indexers (`self[...]: Type { ... }`)
+- `operator` declarations
+
+## `comptime` and cross-assembly templates
+
+- `comptime fn` declarations are **not** emitted as CLR methods, keeping the C#-facing assembly API clean.
+- Public `comptime fn` and public value-generic `struct`/`fn` templates are stored in the `Kern.Comptime` embedded resource (`KRNC`, format version 2) inside the PE `.dll`.

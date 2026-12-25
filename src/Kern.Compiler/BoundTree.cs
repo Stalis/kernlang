@@ -8,6 +8,11 @@ public readonly record struct BoundSpan(SourcePosition Start, int Length)
     internal static BoundSpan From(Token token) => new(token.Position, token.Text.Length);
 }
 
+public sealed record BoundConstParameter(string Name, int Position, KernType ValueType, BoundSpan Span)
+{
+    public override string ToString() => $"const {Name}: {ValueType}";
+}
+
 public sealed class BoundTypeParameter(string name, int position, bool isMethodParameter, BoundSpan span)
 {
     public string Name { get; } = name;
@@ -70,6 +75,11 @@ public readonly struct KernType : IEquatable<KernType>
     public bool ElementIsNullable { get; private init; }
     public bool IsByRef { get; private init; }
     public bool IsConst { get; private init; }
+    public int FixedArrayLength { get; private init; }
+    public bool IsFixedArray => FixedArrayLength > 0;
+    private ComptimeValue[]? constArguments { get; init; }
+    public IReadOnlyList<ComptimeValue> ConstArguments => constArguments ?? [];
+    public bool HasConstArguments => constArguments is { Length: > 0 };
 
     public PrimitiveTypeCode Primitive => ArrayDepth == 0 && !IsByRef ? primitive : default;
     public BoundAggregate? Aggregate => ArrayDepth == 0 && !IsByRef ? aggregate : null;
@@ -129,7 +139,7 @@ public readonly struct KernType : IEquatable<KernType>
         return false;
     }
 
-    internal KernType LeafType => this with { ArrayDepth = 0, arrayLayers = null, IsNullable = ElementIsNullable, ElementIsNullable = false, IsByRef = false };
+    internal KernType LeafType => this with { ArrayDepth = 0, FixedArrayLength = 0, arrayLayers = null, IsNullable = ElementIsNullable, ElementIsNullable = false, IsByRef = false };
     internal KernType ElementType => ArrayDepth <= 1
         ? LeafType
         : LeafType.WithArrayLayers(GetArrayLayers().Take(ArrayDepth - 1).ToArray());
@@ -158,6 +168,9 @@ public readonly struct KernType : IEquatable<KernType>
             ElementIsNullable = IsNullable,
         };
     }
+    internal KernType WithFixedArrayLength(int length) => this with { FixedArrayLength = length, ArrayDepth = 1 };
+    internal KernType WithConstArguments(ComptimeValue[] args) => this with { constArguments = args.Length > 0 ? args : null };
+
     internal KernType WithGenericArguments(KernType[] args) =>
         new(primitive, aggregate, enumType, interfaceType, clrType, typeParameter, args)
         {
@@ -168,6 +181,8 @@ public readonly struct KernType : IEquatable<KernType>
             ElementIsNullable = ElementIsNullable,
             IsByRef = IsByRef,
             IsConst = IsConst,
+            FixedArrayLength = FixedArrayLength,
+            constArguments = constArguments,
         };
 
     internal KernType Substitute(IReadOnlyDictionary<BoundTypeParameter, KernType> map)
@@ -239,8 +254,19 @@ public readonly struct KernType : IEquatable<KernType>
             ElementIsNullable != other.ElementIsNullable ||
             IsByRef != other.IsByRef ||
             IsConst != other.IsConst ||
+            FixedArrayLength != other.FixedArrayLength ||
             !SameClrType(clrType, other.clrType))
             return false;
+
+        var leftConstLen = constArguments?.Length ?? 0;
+        var rightConstLen = other.constArguments?.Length ?? 0;
+        if (leftConstLen != rightConstLen)
+            return false;
+        for (var i = 0; i < leftConstLen; i++)
+        {
+            if (!Equals(constArguments![i], other.constArguments![i]))
+                return false;
+        }
 
         var leftLen = genericArguments?.Length ?? 0;
         var rightLen = other.genericArguments?.Length ?? 0;
@@ -276,6 +302,12 @@ public readonly struct KernType : IEquatable<KernType>
         hash.Add(ElementIsNullable);
         hash.Add(IsByRef);
         hash.Add(IsConst);
+        hash.Add(FixedArrayLength);
+        if (constArguments is not null)
+        {
+            foreach (var c in constArguments)
+                hash.Add(c);
+        }
         if (clrType is not null)
         {
             hash.Add(clrType.Assembly.GetName().Name, StringComparer.Ordinal);
@@ -311,7 +343,9 @@ public readonly struct KernType : IEquatable<KernType>
         var name = typeParameter?.Name ?? aggregate?.FullName ?? enumType?.FullName ?? interfaceType?.FullName
             ?? (clrType is not null ? FormatClrName(clrType) : primitive.ToString());
         if (genericArguments is { Length: > 0 } args)
-            name += "<" + string.Join(", ", args) + ">";
+            name += "<" + string.Join(", ", args) + (constArguments is { Length: > 0 } cargs ? ", " + string.Join(", ", cargs.Select(c => c.ToMangleKey())) : "") + ">";
+        else if (constArguments is { Length: > 0 } cargsOnly)
+            name += "<" + string.Join(", ", cargsOnly.Select(c => c.ToMangleKey())) + ">";
         if (ArrayDepth > 0)
         {
             if (ElementIsNullable)
@@ -346,6 +380,8 @@ public sealed record BoundProgram(BoundRoutine? EntryPoint, IReadOnlyList<BoundR
 {
     public IReadOnlyList<BoundModule> Modules { get; init; } = [];
     public IReadOnlyList<BoundAttributeApplication> Attributes { get; init; } = [];
+    public IReadOnlyList<InlineArrayDescriptor> InlineArrays { get; init; } = [];
+    public IReadOnlyList<string> TemplateSources { get; init; } = [];
 }
 
 public sealed class BoundAggregate(string name, BoundSpan span, bool isStruct, string? @namespace = null, bool isRefStruct = false)
@@ -355,6 +391,8 @@ public sealed class BoundAggregate(string name, BoundSpan span, bool isStruct, s
     public string? Namespace { get; } = @namespace;
     public bool IsRefStruct { get; } = isRefStruct;
     public IReadOnlyList<BoundTypeParameter> TypeParameters { get; internal set; } = [];
+    public IReadOnlyList<BoundConstParameter> ConstParameters { get; internal set; } = [];
+    public bool IsValueGenericTemplate => ConstParameters.Count > 0;
     public string ClrName => TypeParameters.Count == 0 ? Name : $"{Name}`{TypeParameters.Count}";
     public string FullName => string.IsNullOrEmpty(Namespace) ? Name : $"{Namespace}.{Name}";
     public BoundSpan Span { get; } = span;
@@ -391,6 +429,8 @@ public sealed class BoundInterface(string name, string? @namespace = null)
     public string Name { get; } = name;
     public string? Namespace { get; } = @namespace;
     public IReadOnlyList<BoundTypeParameter> TypeParameters { get; internal set; } = [];
+    public IReadOnlyList<BoundConstParameter> ConstParameters { get; internal set; } = [];
+    public bool IsValueGenericTemplate => ConstParameters.Count > 0;
     public string ClrName => TypeParameters.Count == 0 ? Name : $"{Name}`{TypeParameters.Count}";
     public string FullName => string.IsNullOrEmpty(Namespace) ? Name : $"{Namespace}.{Name}";
     public IReadOnlyDictionary<string, BoundRoutine> Methods { get; internal set; } = null!;
@@ -420,6 +460,8 @@ public sealed class BoundRoutine(string name, BoundAggregate? owner, IReadOnlyLi
     public bool IsExtension { get; internal init; }
     public bool IsConst { get; internal init; }
     public IReadOnlyList<BoundTypeParameter> TypeParameters { get; internal set; } = [];
+    public IReadOnlyList<BoundConstParameter> ConstParameters { get; internal set; } = [];
+    public bool IsValueGenericTemplate => ConstParameters.Count > 0;
     public MethodDispatch Dispatch { get; internal init; }
     public DeclarationModifiers Modifiers { get; internal init; }
     public bool IsStatic => Owner is null || Modifiers.HasFlag(DeclarationModifiers.Static);
@@ -567,6 +609,9 @@ public enum BoundBinaryOperator
 }
 public sealed record BoundBinary(BoundExpression Left, BoundBinaryOperator Operator, BoundExpression Right, KernType Type,
     BoundSpan Span) : BoundExpression(Type, Span);
+public sealed record BoundFieldInit(BoundField Field, BoundExpression Value, BoundSpan Span);
+public sealed record BoundStructLiteral(KernType Type, BoundAggregate Aggregate, IReadOnlyList<BoundFieldInit> Fields, BoundSpan Span)
+    : BoundExpression(Type, Span);
 public sealed record BoundNew(BoundAggregate Aggregate, IReadOnlyList<BoundExpression> Arguments, BoundSpan Span,
     KernType? ConstructedType = null, BoundRoutine? Constructor = null)
     : BoundExpression(ConstructedType ?? new KernType(default, Aggregate), Span);

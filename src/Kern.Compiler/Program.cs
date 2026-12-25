@@ -70,6 +70,7 @@ static int Compile(string[] sources, string? sourceList, string? requestedName, 
 
         var units = new List<CompilationUnitSyntax>();
         var documents = new List<KernDebugDocument>();
+        var templateSources = new List<string>();
         foreach (var source in paths)
         {
             if (!File.Exists(source))
@@ -77,13 +78,32 @@ static int Compile(string[] sources, string? sourceList, string? requestedName, 
             var bytes = File.ReadAllBytes(source);
             documents.Add(new KernDebugDocument(Path.GetFullPath(source), SHA256.HashData(bytes)));
             using var input = new StreamReader(new MemoryStream(bytes), detectEncodingFromByteOrderMarks: true);
-            using var reader = new StringReader(input.ReadToEnd());
+            var sourceText = input.ReadToEnd();
+            using var reader = new StringReader(sourceText);
             ITokenStream lexer = new FileTokenStream(new KernLexer(reader), source, paths.Length > 1 || sourceList is not null);
-            units.Add(new KernParser(lexer).Parse());
+            var unit = new KernParser(lexer).Parse();
+            units.Add(unit);
+            if (ComptimeMetadata.ExtractTemplateSource(sourceText, unit) is { } extracted)
+                templateSources.Add(extracted);
         }
         var compileReferences = referenceList is null ? references : File.ReadAllLines(referenceList).Where(path => !string.IsNullOrWhiteSpace(path)).ToArray();
+        var importedTemplates = ComptimeMetadata.LoadTemplateSources(compileReferences);
+        if (importedTemplates.Count > 0)
+        {
+            var importedUnits = new List<CompilationUnitSyntax>(importedTemplates.Count);
+            foreach (var snippet in importedTemplates)
+            {
+                using var reader = new StringReader(snippet);
+                ITokenStream lexer = new FileTokenStream(new KernLexer(reader), "<Kern.Comptime>", false);
+                importedUnits.Add(new KernParser(lexer).Parse());
+            }
+            units.InsertRange(0, importedUnits);
+        }
         using var assemblies = compileReferences.Count == 0 ? null : new AssemblyReferences(compileReferences, name, referenceList is not null);
-        var bound = KernBinder.BindUnits(units, library, assemblies?.Assemblies, referenceList is not null);
+        var bound = KernBinder.BindUnits(units, library, assemblies?.Assemblies, referenceList is not null) with
+        {
+            TemplateSources = templateSources,
+        };
         var image = KernIlEmitter.EmitWithSymbols(bound, name, documents, parsedVersion);
 
         var output = Directory.CreateDirectory(outputPath).FullName;

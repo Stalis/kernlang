@@ -43,8 +43,9 @@ public sealed partial class KernIlEmitter
 
     private void PlanClosures(IReadOnlyList<BoundModule> modules)
     {
-        var routines = modules.SelectMany(module => module.Functions.Concat(module.Aggregates.SelectMany(type =>
-            (type.Constructors.Count > 0 ? type.Constructors : [type.Constructor]).Concat(AggregateMethods(type))))).ToArray();
+        var routines = modules.SelectMany(module => module.Functions.Where(f => !f.IsValueGenericTemplate)
+            .Concat(module.Aggregates.Where(t => !t.IsValueGenericTemplate).SelectMany(type =>
+                (type.Constructors.Count > 0 ? type.Constructors : [type.Constructor]).Concat(AggregateMethods(type))))).ToArray();
         var lambdas = routines.SelectMany(routine => Walk(routine.Body).Concat(routine.BaseArguments.SelectMany(Walk)))
             .OfType<BoundLambda>().DistinctBy(lambda => lambda.Routine).ToArray();
         var captured = new HashSet<BoundVariable>(lambdas.SelectMany(lambda => lambda.Captures), ReferenceEqualityComparer.Instance);

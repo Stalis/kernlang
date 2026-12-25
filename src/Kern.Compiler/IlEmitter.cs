@@ -164,6 +164,21 @@ public abstract class IlEmitter
     protected void RecordNullableContextAttribute(EntityHandle parent, byte flag) =>
         pendingNullableContextAttributes.Add((parent, flag));
 
+    private readonly List<(EntityHandle Target, int Length)> pendingInlineArrayAttributes = new();
+    private readonly BlobBuilder managedResources = new();
+    private MemberReferenceHandle inlineArrayCtor;
+
+    protected void RecordInlineArrayAttribute(EntityHandle target, int length) =>
+        pendingInlineArrayAttributes.Add((target, length));
+
+    protected void AddEmbeddedResource(string name, byte[] data)
+    {
+        var offset = (uint)managedResources.Count;
+        managedResources.WriteInt32(data.Length);
+        managedResources.WriteBytes(data);
+        metadata.AddManifestResource(ManifestResourceAttributes.Public, metadata.GetOrAddString(name), default, offset);
+    }
+
     protected void RecordIsByRefLike(EntityHandle target) => pendingIsByRefLike.Add(target);
     protected void RecordIsReadOnly(EntityHandle target) => pendingIsReadOnly.Add(target);
     protected void RecordConstAttribute(EntityHandle target) => pendingConstAttributes.Add(target);
@@ -945,6 +960,29 @@ public abstract class IlEmitter
         foreach (var target in pendingExtensionAttributes)
             entries.Add((CodedIndex.HasCustomAttribute(target), target, extensionAttrCtor, emptyBlob));
 
+        if (pendingInlineArrayAttributes.Count > 0)
+        {
+            if (inlineArrayCtor.IsNil)
+            {
+                var attrType = ReferenceType(typeof(System.Runtime.CompilerServices.InlineArrayAttribute));
+                var sig = new BlobBuilder();
+                new BlobEncoder(sig).MethodSignature(isInstanceMethod: true)
+                    .Parameters(1, out var retEnc, out var paramEnc);
+                retEnc.Void();
+                paramEnc.AddParameter().Type().Int32();
+                inlineArrayCtor = metadata.AddMemberReference(attrType, metadata.GetOrAddString(".ctor"),
+                    metadata.GetOrAddBlob(sig));
+            }
+            foreach (var (target, length) in pendingInlineArrayAttributes)
+            {
+                var blob = new BlobBuilder();
+                blob.WriteUInt16(1);
+                blob.WriteInt32(length);
+                blob.WriteUInt16(0);
+                entries.Add((CodedIndex.HasCustomAttribute(target), target, inlineArrayCtor, metadata.GetOrAddBlob(blob)));
+            }
+        }
+
         entries.Sort(static (a, b) => a.SortKey.CompareTo(b.SortKey));
         foreach (var (_, parent, ctor, blob) in entries)
             metadata.AddCustomAttribute(parent, ctor, blob);
@@ -1059,7 +1097,9 @@ public abstract class IlEmitter
         debugDirectory.AddReproducibleEntry();
         if (symbols is not null)
             symbols.Build(metadata.GetRowCounts(), entryPoint, assemblyName!, debugDirectory);
-        new ManagedPEBuilder(header, new MetadataRootBuilder(metadata), bodies, debugDirectoryBuilder: debugDirectory,
+        new ManagedPEBuilder(header, new MetadataRootBuilder(metadata), bodies,
+            managedResources: managedResources.Count > 0 ? managedResources : null,
+            debugDirectoryBuilder: debugDirectory,
             entryPoint: entryPoint, deterministicIdProvider: DeterministicContentId).Serialize(image);
         return image;
     }

@@ -1,6 +1,8 @@
 # Kern Documentation
 
-This documentation describes the Kern language and compiler implementation introduced through commit `f9f3ef2`. The compiler and SDK projects currently declare package version `0.2.0` and target `net8.0`. The language and CLR integration work is described as v0.2 in the [design plan](plans/2026-12-22-kern-v0.2-language-and-clr-design.md). Package versions are independent of that design label.
+Kern is a statically typed, compact programming language targeting .NET 8 (ECMA-335 IL) with bidirectional CLR interoperability, full compile-time evaluation (`comptime`), value generics (`<T, const N: i32>`), inline fixed-size arrays (`T[N]` via `InlineArrayAttribute`), and cross-assembly `Kern.Comptime` metadata resources.
+
+User-defined declarations are intentionally minimal: `struct`, `enum`, `interface`, free functions `fn`, methods inside `struct`, and extension functions `fn (self: T) ...`. CLR classes, properties, indexers, constructors, and events can be *consumed* directly from .NET assemblies, but cannot be declared in Kern source.
 
 ## Guides
 
@@ -23,5 +25,3 @@ This documentation describes the Kern language and compiler implementation intro
 
 - [CLI](tooling/cli.md), [SDK and MSBuild](tooling/sdk-and-msbuild.md), [Testing](tooling/testing.md), and [CI and Releases](tooling/ci-and-releases.md)
 - [Architecture](internals/architecture.md), [Binder and Type Checking](internals/binder-and-type-checking.md), and [IL Emission](internals/il-emission.md)
-
-The [plans](plans/) directory records historical design decisions and implementation plans. The compiler and tests determine current behavior where a plan and the implementation differ.

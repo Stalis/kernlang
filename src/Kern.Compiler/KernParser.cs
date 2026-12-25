@@ -37,17 +37,16 @@ public sealed partial class KernParser(ITokenStream tokens) : Parser(tokens)
                 throw Unexpected("a top-level declaration ('import' must appear before declarations)");
             var attributes = ParseAttributes();
             var visibility = ParseVisibility(topLevel: true) ?? MemberVisibility.Internal;
-            var modifiers = ParseModifiers(DeclarationModifiers.Abstract | DeclarationModifiers.Sealed |
-                DeclarationModifiers.Readonly | DeclarationModifiers.Extern);
-            if (TryRead(TokenKind.Keyword, "class"))
-                aggregates.Add(ParseAggregate(false, false, visibility, modifiers, attributes));
-            else if (TryRead(TokenKind.Keyword, "ref"))
+            var modifiers = ParseModifiers(DeclarationModifiers.Extern);
+            if (Peek() is { Kind: TokenKind.Keyword, Text: "class" } cls)
+                throw Error(cls, "User-defined 'class' declarations are not supported; use 'struct', 'enum', or 'interface'.");
+            if (Peek() is { Kind: TokenKind.Keyword, Text: "ref" } refKw)
+                throw Error(refKw, "'ref struct' declarations are not supported; use 'struct'.");
+            if (TryRead(TokenKind.Keyword, "struct"))
             {
-                Expect(TokenKind.Keyword, "struct");
-                aggregates.Add(ParseAggregate(true, true, visibility, modifiers, attributes));
-            }
-            else if (TryRead(TokenKind.Keyword, "struct"))
+                CheckModifiers(modifiers, DeclarationModifiers.None);
                 aggregates.Add(ParseAggregate(true, false, visibility, modifiers, attributes));
+            }
             else if (TryRead(TokenKind.Keyword, "enum"))
             {
                 CheckModifiers(modifiers, DeclarationModifiers.None);
@@ -111,11 +110,26 @@ public sealed partial class KernParser(ITokenStream tokens) : Parser(tokens)
         Expect(TokenKind.Operator, "<");
         var args = new List<TypeSyntax>();
         do
-            args.Add(ParseType(depth));
+        {
+            if (IsConstGenericArgumentStart())
+            {
+                var expr = ParseExpression(minimumPrecedence: 8, depth: depth + 1);
+                args.Add(new TypeSyntax(new QualifiedName(expr.Token, []), 0) { ConstExpression = expr });
+            }
+            else
+            {
+                args.Add(ParseType(depth));
+            }
+        }
         while (TryRead(TokenKind.Comma) && !CanReadTypeClose);
         closing = ReadTypeClose();
         return args;
     }
+
+    private bool IsConstGenericArgumentStart() => Peek() is
+        { Kind: TokenKind.LiteralNumber or TokenKind.LiteralString or TokenKind.LiteralChar } or
+        { Kind: TokenKind.Keyword, Text: "true" or "false" or "comptime" } or
+        { Kind: TokenKind.Operator, Text: "-" or "+" or "!" or "~" };
 
     private bool TryParseExpressionTypeArguments(out IReadOnlyList<TypeSyntax>? args, bool requireDot = false)
     {
@@ -278,7 +292,7 @@ public sealed partial class KernParser(ITokenStream tokens) : Parser(tokens)
         }
 
         ExpressionSyntax target;
-        if (allowValue || Peek() is { Kind: TokenKind.Keyword, Text: "try" or "match" } or { Kind: TokenKind.LeftParenthesis })
+        if (allowValue || Peek() is { Kind: TokenKind.Keyword, Text: "try" or "match" or "comptime" } or { Kind: TokenKind.LeftParenthesis })
             target = ParseExpression(depth: depth + 1);
         else
         {
@@ -297,7 +311,7 @@ public sealed partial class KernParser(ITokenStream tokens) : Parser(tokens)
             return new ExpressionStatementSyntax(target);
         if (target is InvocationSyntax call)
             return new CallStatementSyntax(call);
-        if (target is TrySyntax or MatchSyntax)
+        if (target is TrySyntax or MatchSyntax or ComptimeAssertSyntax or ComptimeBlockSyntax or ComptimeExpressionSyntax)
             return new ExpressionStatementSyntax(target);
         throw Unexpected("'='");
     }
@@ -322,9 +336,46 @@ public sealed partial class KernParser(ITokenStream tokens) : Parser(tokens)
         {
             if (Peek() is { Kind: TokenKind.LeftParenthesis })
                 return new CallSyntax(name, ParseArguments(depth), typeArgs);
+            if (first.Text != "self" && CanStartStructLiteral())
+                return ParseStructLiteral(new TypeSyntax(name, 0) { TypeArguments = typeArgs }, depth);
             return new GenericNameSyntax(name, typeArgs!);
         }
-        return Peek() is { Kind: TokenKind.LeftParenthesis } ? ParseCall(name, depth) : new NameSyntax(name);
+        if (Peek() is { Kind: TokenKind.LeftParenthesis })
+            return ParseCall(name, depth);
+        if (first.Text != "self" && CanStartStructLiteral())
+            return ParseStructLiteral(new TypeSyntax(name, 0), depth);
+        return new NameSyntax(name);
+    }
+
+    private bool CanStartStructLiteral()
+    {
+        if (Peek() is not { Kind: TokenKind.LeftBrace })
+            return false;
+        Mark();
+        Read(); // '{'
+        var result = Peek() is { Kind: TokenKind.RightBrace }
+            || (Peek() is { Kind: TokenKind.Identifier } && Read() is not null && Peek() is { Kind: TokenKind.Colon });
+        Rewind();
+        return result;
+    }
+
+    private StructLiteralSyntax ParseStructLiteral(TypeSyntax type, int depth)
+    {
+        var open = Expect(TokenKind.LeftBrace, "{");
+        var fields = new List<FieldInitializerSyntax>();
+        while (!TryRead(TokenKind.RightBrace))
+        {
+            var field = Expect(TokenKind.Identifier);
+            Expect(TokenKind.Colon, ":");
+            var value = ParseExpression(depth: depth + 1);
+            fields.Add(new FieldInitializerSyntax(field, value));
+            if (!TryRead(TokenKind.Comma))
+            {
+                Expect(TokenKind.RightBrace, "}");
+                break;
+            }
+        }
+        return new StructLiteralSyntax(open, type, fields);
     }
 
     private QualifiedName ParseName(Token first)
@@ -393,9 +444,20 @@ public sealed partial class KernParser(ITokenStream tokens) : Parser(tokens)
             layers ??= [];
             if (layers.Count >= MaxArrayDepth)
                 throw Unexpected("a type within the array nesting limit");
-            var rank = ParseArrayRank();
+            ExpressionSyntax? fixedLength = null;
+            int rank;
+            if (Peek() is not { Kind: TokenKind.RightBracket or TokenKind.Comma })
+            {
+                fixedLength = ParseExpression(depth: depth + 1);
+                Expect(TokenKind.RightBracket, "]");
+                rank = 1;
+            }
+            else
+            {
+                rank = ParseArrayRank();
+            }
             nullable = TryRead(TokenKind.Question);
-            layers.Add(new ArrayLayerSyntax(rank, nullable));
+            layers.Add(new ArrayLayerSyntax(rank, nullable, fixedLength));
         }
 
         return type with
@@ -566,6 +628,19 @@ public sealed partial class KernParser(ITokenStream tokens) : Parser(tokens)
         }
         else if (TryRead(TokenKind.Keyword, "new"))
             left = ParseNew(depth);
+        else if (token is { Kind: TokenKind.Keyword, Text: "comptime" })
+        {
+            Read();
+            if (Peek() is { Kind: TokenKind.LeftBrace })
+                left = new ComptimeBlockSyntax(token, ParseValueBlock(depth + 1));
+            else if (Peek() is { Kind: TokenKind.Identifier, Text: "assert" })
+            {
+                var assertTok = Read();
+                left = new ComptimeAssertSyntax(token, ParseArguments(depth + 1));
+            }
+            else
+                left = new ComptimeExpressionSyntax(token, ParseExpression(CastPrecedence, depth + 1));
+        }
         else if (token is { Kind: TokenKind.Keyword, Text: "try" or "match" or "fn" })
         {
             Read();
@@ -671,6 +746,7 @@ public sealed record FunctionSyntax(Token Name, IReadOnlyList<ParameterSyntax> P
     public DeclarationModifiers Modifiers { get; init; }
     public IReadOnlyList<AttributeSyntax> Attributes { get; init; } = [];
     public IReadOnlyList<AttributeSyntax> ReturnAttributes { get; init; } = [];
+    public IReadOnlyList<GenericParameterSyntax> GenericParameters { get; init; } = [];
 }
 
 public sealed record AggregateSyntax(Token Name, bool IsStruct, IReadOnlyList<TypeSyntax> Bases, IReadOnlyList<FieldSyntax> Fields,
@@ -683,6 +759,7 @@ public sealed record AggregateSyntax(Token Name, bool IsStruct, IReadOnlyList<Ty
     public IReadOnlyList<AttributeSyntax> Attributes { get; init; } = [];
     public IReadOnlyList<PropertySyntax> Properties { get; init; } = [];
     public ConstructorSyntax? StaticConstructor { get; init; }
+    public IReadOnlyList<GenericParameterSyntax> GenericParameters { get; init; } = [];
 }
 
 public sealed record EnumSyntax(Token Name, IReadOnlyList<EnumMemberSyntax> Members)
@@ -741,7 +818,7 @@ public sealed record ParameterSyntax(Token Name, TypeSyntax Type)
     public ExpressionSyntax? Default { get; init; }
     public IReadOnlyList<AttributeSyntax> Attributes { get; init; } = [];
 }
-public sealed record GenericParameterSyntax(Token Name, Variance Variance);
+public sealed record GenericParameterSyntax(Token Name, Variance Variance, bool IsConst = false, TypeSyntax? ValueType = null);
 public sealed record AttributeSyntax(Token At, QualifiedName Name, IReadOnlyList<ExpressionSyntax> Arguments);
 public sealed record AccessorSyntax(Token Keyword, MemberVisibility? Visibility, BlockSyntax? Body);
 public sealed record PropertySyntax(Token Name, TypeSyntax Type, MemberVisibility Visibility, IReadOnlyList<AccessorSyntax> Accessors,
@@ -783,6 +860,12 @@ public abstract record ExpressionSyntax(Token Token)
     internal const int MaxDepth = 256;
 }
 
+public sealed record ComptimeExpressionSyntax(Token Keyword, ExpressionSyntax Expression) : ExpressionSyntax(Keyword);
+public sealed record ComptimeBlockSyntax(Token Keyword, ValueBlockSyntax Body) : ExpressionSyntax(Keyword);
+public sealed record ComptimeAssertSyntax(Token Keyword, IReadOnlyList<ExpressionSyntax> Arguments) : ExpressionSyntax(Keyword);
+public sealed record FieldInitializerSyntax(Token Name, ExpressionSyntax Value);
+public sealed record StructLiteralSyntax(Token OpenBrace, TypeSyntax Type, IReadOnlyList<FieldInitializerSyntax> Fields)
+    : ExpressionSyntax(OpenBrace);
 public sealed record AtomSyntax(Token Token) : ExpressionSyntax(Token);
 public sealed record NameSyntax(QualifiedName Name) : ExpressionSyntax(Name.First);
 public sealed record GenericNameSyntax(QualifiedName Name, IReadOnlyList<TypeSyntax> TypeArguments) : ExpressionSyntax(Name.First);
@@ -834,11 +917,13 @@ public sealed record CatchSyntax(Token Keyword, Token? Name, TypeSyntax? Type, E
 public sealed record TrySyntax(Token Keyword, ValueBlockSyntax Body, IReadOnlyList<CatchSyntax> Catches, BlockSyntax? Finally)
     : ExpressionSyntax(Keyword);
 
-public sealed record ArrayLayerSyntax(int Rank, bool IsNullable);
+public sealed record ArrayLayerSyntax(int Rank, bool IsNullable, ExpressionSyntax? FixedLength = null);
 public sealed record TypeSyntaxBox(TypeSyntax Value);
 
 public readonly record struct TypeSyntax(QualifiedName Name, int ArrayDepth, bool IsNullable = false, bool ElementIsNullable = false)
 {
+    public ExpressionSyntax? ConstExpression { get; init; }
+    public bool IsConstArg => ConstExpression is not null;
     public IReadOnlyList<TypeSyntax>? TypeArguments { get; init; }
     public IReadOnlyList<ArrayLayerSyntax>? ArrayLayers { get; init; }
     public IReadOnlyList<TypeSyntax>? TupleElements { get; init; }

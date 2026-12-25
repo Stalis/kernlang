@@ -1,6 +1,6 @@
 # Language Tour
 
-These examples use the syntax implemented in the current development tree. For a complete, runnable program, see [29_phase2.kern](../../examples/29_phase2.kern).
+These examples reflect the redesigned Kern language targeting .NET 8. See [30_redesign_comptime.kern](../../examples/30_redesign_comptime.kern) and [31_value_generics.kern](../../examples/31_value_generics.kern) for complete runnable programs.
 
 ## Variables and functions
 
@@ -17,128 +17,94 @@ fn main() {
 }
 ```
 
-Types may be annotated with `name: Type`. `const` prevents rebinding and provides a const view of mutable objects. Kern uses checked integer arithmetic and supports hexadecimal, binary, and octal literals, digit separators, bitwise operators, and shifts.
+Kern uses checked integer arithmetic and supports hex, binary, and octal literals, digit separators, bitwise operators, and shifts.
 
-## Control flow
+## Structs, struct literals, methods, and extensions
+
+User-defined types are `struct`, `enum`, and `interface`. Initialize structs with struct literals (`Type { field: value }`) or regular helper functions. Both in-struct methods and extension functions are supported.
 
 ```kern
-fn main() {
-    var total = 0
-    for value in 1..=3 {
-        total += value
+public struct Point {
+    public x: i64
+    public y: i64
+
+    public fn add(other: Point): Point {
+        return Point { x: self.x + other.x, y: self.y + other.y }
     }
-    defer print("done")
-    print(total)
+}
+
+public fn (self: Point) sum(): i64 {
+    return self.x + self.y
+}
+
+fn main() {
+    var p = Point { x: 3, y: 4 }.add(Point { x: 10, y: 20 })
+    print(p.sum()) // 37
 }
 ```
 
-A range ending in `..` excludes its upper endpoint. `..=` includes it. `for` also iterates vectors and supported CLR enumerable values. `defer` runs on scope exit in reverse registration order.
+## Compile-time evaluation (`comptime`)
+
+`comptime fn` runs at compile time over `BoundTree`, supporting structs, arrays, strings, loops, `match`, `defer`, and recursion (with bounded step and depth limits). Use `comptime { ... }` for compile-time blocks and `comptime assert(...)` for static checks.
 
 ```kern
-import System
+comptime fn fib(n: i64): i64 {
+    if n <= 1 { return n }
+    return fib(n - 1) + fib(n - 2)
+}
 
 fn main() {
-    var result = try {
-        throw new FormatException()
-    } catch e: FormatException when true {
-        42
-    } finally {
-        print("finished")
+    comptime assert(fib(7) == 13, "fib(7) must equal 13")
+    const total = comptime {
+        var acc: i64 = 0
+        var i: i64 = 1
+        while i <= 6 {
+            acc += i
+            i += 1
+        }
+        acc
     }
-    print(result)
+    print(total) // 21
 }
 ```
 
-`match` supports constants, type patterns, guards, and a wildcard. Match arms must be exhaustive.
+`comptime fn` declarations are **not** emitted as CLR methods, keeping the public C#-facing API clean. Public `comptime fn` and value-generic templates are stored in the `Kern.Comptime` embedded resource inside the `.dll` so other Kern projects can use them without the original `.kern` sources.
 
-## Types and constructors
+## Value generics and inline fixed-size arrays (`T[N]`)
 
-```kern
-public class Counter {
-    private value: i32
-    public Counter(value: i32) { self.value = value }
-    public fn read(): i32 { return self.value }
-}
-
-fn main() {
-    var counter = new Counter(42)
-    print(counter.read())
-}
-```
-
-Members default to private, and declarations at the top level default to internal. A constructor uses the type name. A parameterless public constructor is synthesized when no constructor is declared. Structs, enums, interfaces, generics, properties, and indexers are also available.
-
-## Lambdas and arrays
+Generic structs and functions accept both type parameters and `const` value parameters (`bool`, integers, `char`, `string`, `enum`). Fixed-size arrays `T[N]` compile to .NET 8 `[InlineArray(N)]` value types with zero heap allocation and a compile-time `.Length`.
 
 ```kern
-import System.Collections.Generic
-import System.Linq
+public struct Vec<T, const N: i32> {
+    public data: T[N]
+}
 
-fn main() {
-    var values = new List<i64>()
-    values.Add(1)
-    values.Add(2)
-    for value in values.Where(fn(x) => x % 2 == 0) {
-        print(value)
+public fn sum_vec<const N: i32>(v: Vec<i32, N>): i32 {
+    var total: i32 = 0
+    var i: i32 = 0
+    while i < N {
+        total += v.data[i]
+        i += 1
     }
-
-    var matrix = new i32[2, 3]
-    matrix[1, 2] = 42
-    print(matrix[1, 2])
-}
-```
-
-A lambda parameter can omit its type when a target delegate supplies it. Otherwise write the parameter type, as in `fn(x: i64) => x + 1`. Lambdas can capture supported local variables. See [Types](../reference/types.md), [Expressions](../reference/expressions-and-operators.md), and [CLR Interop](clr-interop.md).
-
-## Generics and interfaces
-
-A generic declaration can constrain its type parameters with `where`. A class can implement more than one interface.
-
-```kern
-interface IProducer<T> {
-    fn produce(): T
-}
-
-class IntProducer: IProducer<i32> {
-    public fn produce(): i32 { return 77 }
-}
-
-fn identity<T>(value: T): T { return value }
-
-fn main() {
-    var producer: IProducer<i32> = new IntProducer()
-    print(producer.produce())
-    print(identity<i32>(9))
-}
-```
-
-Interfaces support `out` and `in` type parameters when their uses satisfy the variance rules. See [21_generics.kern](../../examples/21_generics.kern) for generic classes, structs, and `class`, `struct`, and `new` constraints.
-
-## Nullable values and references
-
-A type followed by `?` can hold `null`. The compiler narrows supported local variables after a null comparison.
-
-```kern
-fn describe(text: string?): string {
-    if text == null { return "empty" }
-    return text
+    return total
 }
 
 fn main() {
-    print(describe(null))
-    print(describe("ready"))
+    var v = Vec<i32, 3> {}
+    v.data[0] = 10
+    v.data[1] = 20
+    v.data[2] = 12
+    print(v.data.Length)  // 3
+    print(sum_vec<3>(v))  // 42
 }
 ```
 
-`&` can pass a writable variable to a function. `out` provides an output value and `in` provides a read-only reference.
+## Control flow, nullability, and references
 
-```kern
-fn fill(value: out i64) { value = 42 }
+- `for value in 1..=3`, `while`, `match` (exhaustive), `try`/`catch`/`finally`, and `defer` (reverse order on scope exit).
+- `T?` denotes nullable types with flow narrowing after null checks.
+- Managed references use `&` (`&T`, `&const T`, `&x`); `out` and `in` remain supported for CLR interop.
 
-fn main() {
-    fill(out var result)
-    print(result)
-}
-```
+## CLR interop
 
-Reference lifetimes and const access are checked by the binder. See [25_refs.kern](../../examples/25_refs.kern) and [26_constness.kern](../../examples/26_constness.kern) for additional examples.
+CLR classes, generic types, constructors (`new List<i64>()`), properties, indexers, and delegates from .NET assemblies can be consumed directly. See [CLR Interop](clr-interop.md).

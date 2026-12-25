@@ -9,19 +9,19 @@ Kern targets .NET 8. Built-in numeric names map to CLR primitives.
 | `f32`, `f64` | `Single`, `Double` |
 | `bool`, `char`, `string`, `object` | `Boolean`, `Char`, `String`, `Object` |
 
-Use CLR names such as `System.Decimal`, `System.IntPtr`, and `System.UIntPtr` directly. `19.99m` is a Decimal literal. Unsuffixed integers default to `i64` and unsuffixed floating-point numbers to `f64`, with contextual typing where supported. Integer arithmetic is checked and implicit numeric widening is not generally provided.
+Use CLR names such as `System.Decimal`, `System.IntPtr`, and `System.UIntPtr` directly. `19.99m` is a Decimal literal. Unsuffixed integers default to `i64` and unsuffixed floating-point numbers to `f64`, with contextual typing where supported. Integer arithmetic is checked.
 
 ## Composite types
 
-- `class` is a reference type. `struct`, `readonly struct`, `ref struct`, and `enum` are value types. Enum storage defaults to `i32` and can be declared as another fixed-width integer type.
-- `T[]` is a vector, `T[][]` is jagged, and `T[,]` is rectangular. Allocate with `new i32[n][]` or `new i32[rows, cols]`. Rectangular arrays use one index per dimension.
+- `struct` and `enum` are user-defined value types. `interface` defines a contract. CLR `class` and delegate types can be consumed directly from referenced assemblies.
+- `T[N]` is an inline fixed-size array backed by a synthesized `[System.Runtime.CompilerServices.InlineArray(N)]` value type (zero heap allocation). `N` must be a positive compile-time 32-bit integer expression. `.Length` evaluates to a compile-time `i64` constant.
+- `T[]` is a managed CLR vector, `T[][]` is jagged, and `T[,]` is rectangular. Allocate with `new i32[n][]` or `new i32[rows, cols]`.
 - `T?` is nullable. Nullability can occur at individual array layers, as in `i32[]?[]`. A nullable value type uses `System.Nullable<T>`.
 - `(i32, string)` is a tuple backed by `System.ValueTuple`. `var (a, b) = pair` and `const (a, b) = pair` destructure a tuple.
-- `(i32) -> string` describes a delegate. `() -> i32?` returns a nullable integer, while `(() -> i32)?` is a nullable delegate.
-- Generic classes, structs, interfaces, and routines support `where` constraints. Interfaces can declare `out` or `in` type parameters subject to variance checking.
+- `(i32) -> string` describes a delegate.
+- Pure type generics (`List<T>`, `fn id<T>`) emit as native CLR generics.
+- Value generics (`struct Vec<T, const N: i32>`, `fn sum_vec<const N: i32>`) are monomorphized into deterministic CLR types/methods (e.g. `Vec__Int32__3`, `sum_vec__3`). Allowed `const` parameter types: `bool`, integers (`i8..i64`, `u8..u64`), `char`, `string`, and `enum` (floating-point types are rejected).
 
 ## References and const
 
-`&T` is a managed reference, and `&const T` is a reference through which `T` cannot be mutated. Local `const` prevents rebinding and gives a const view of an object. For a reference local, `const r: &T` prevents rebinding while allowing writes to the referenced mutable value. The compiler checks reference lifetimes and rejects escaping references to local state.
-
-Range expressions produce a local range value. Its endpoints must be matching integer types. Range values are consumed by `for` and cannot appear in public signatures or fields.
+Managed references use `&` exclusively (`&T`, `&const T`, `&x`). `ref` remains reserved as a keyword only to emit a clear diagnostic on `ref struct` and cannot be used as an identifier. Local `const` prevents rebinding and gives a const view of an object. The compiler checks reference lifetimes and rejects escaping references to local state.
