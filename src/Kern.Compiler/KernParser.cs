@@ -666,6 +666,7 @@ public sealed record FunctionSyntax(Token Name, IReadOnlyList<ParameterSyntax> P
     IReadOnlyList<StatementSyntax> Body, IReadOnlyList<Token>? TypeParameters = null,
     IReadOnlyList<TypeConstraintSyntax>? Constraints = null, ParameterSyntax? Receiver = null, bool IsConst = false)
 {
+    public bool IsComptime { get; init; }
     public MemberVisibility Visibility { get; init; } = MemberVisibility.Internal;
     public DeclarationModifiers Modifiers { get; init; }
     public IReadOnlyList<AttributeSyntax> Attributes { get; init; } = [];

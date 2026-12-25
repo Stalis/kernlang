@@ -83,6 +83,7 @@ public readonly struct KernType : IEquatable<KernType>
     public bool IsVoid => ArrayDepth == 0 && !IsNullable && !IsByRef && primitive == PrimitiveTypeCode.Void &&
         aggregate is null && enumType is null && interfaceType is null && clrType is null && typeParameter is null;
 
+    public bool IsBoolean => ArrayDepth == 0 && !IsNullable && !IsByRef && primitive == PrimitiveTypeCode.Boolean;
     public bool IsSignedInteger => ArrayDepth == 0 && !IsNullable && !IsByRef &&
         primitive is PrimitiveTypeCode.SByte or PrimitiveTypeCode.Int16 or PrimitiveTypeCode.Int32 or PrimitiveTypeCode.Int64;
     public bool IsUnsignedInteger => ArrayDepth == 0 && !IsNullable && !IsByRef &&
@@ -411,6 +412,7 @@ public sealed class BoundField(string name, KernType type, MemberVisibility visi
 public sealed class BoundRoutine(string name, BoundAggregate? owner, IReadOnlyList<BoundVariable> parameters, KernType result,
     MemberVisibility visibility, BoundSpan span)
 {
+    public bool IsComptime { get; internal init; }
     public string Name { get; } = name;
     public BoundAggregate? Owner { get; } = owner;
     public BoundInterface? Interface { get; internal init; }

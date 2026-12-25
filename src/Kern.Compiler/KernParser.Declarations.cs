@@ -78,6 +78,10 @@ public sealed partial class KernParser
         IReadOnlyList<AttributeSyntax> attributes)
     {
         CheckModifiers(modifiers, DeclarationModifiers.Extern);
+        var comptimeToken = Peek();
+        var isComptime = TryRead(TokenKind.Keyword, "comptime");
+        if (isComptime && modifiers.HasFlag(DeclarationModifiers.Extern))
+            throw Error(comptimeToken!.Value, "'extern' cannot be combined with 'comptime'.");
         var isConst = TryRead(TokenKind.Keyword, "const");
         Expect(TokenKind.Keyword, "fn");
         ParameterSyntax? receiver = null;
@@ -95,6 +99,7 @@ public sealed partial class KernParser
         var constraints = ParseWhereConstraints();
         return new FunctionSyntax(name, parameters, type, ParseRoutineBody(modifiers), typeParams, constraints, receiver, isConst)
         {
+            IsComptime = isComptime,
             Visibility = visibility,
             Modifiers = modifiers,
             Attributes = attributes,

@@ -17,6 +17,6 @@ module new null operator out params private protected public readonly ref
 return sealed self static struct throw true try var virtual override when where while
 ```
 
-`comptime` is reserved. `init` remains a keyword for diagnostics but is not constructor syntax. `get` and `set` are identifiers interpreted as accessors in a property. Operators include arithmetic, comparisons, logical and bitwise operators, shifts, compound assignments, `..`, and `..=`. The lexer recognizes `->`, `=>`, `@`, braces, brackets, parentheses, commas, colons, semicolons, dots, and question marks. The parser splits `>>` when closing nested generic arguments.
+`comptime` marks compile-time evaluated functions (see [limitations](limitations-and-quirks.md) for current restrictions). `init` remains a keyword for diagnostics but is not constructor syntax. `get` and `set` are identifiers interpreted as accessors in a property. Operators include arithmetic, comparisons, logical and bitwise operators, shifts, compound assignments, `..`, and `..=`. The lexer recognizes `->`, `=>`, `@`, braces, brackets, parentheses, commas, colons, semicolons, dots, and question marks. The parser splits `>>` when closing nested generic arguments.
 
 See [expressions](expressions-and-operators.md) for precedence and [grammar](grammar.md) for syntactic forms.

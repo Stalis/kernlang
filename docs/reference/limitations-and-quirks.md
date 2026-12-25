@@ -4,7 +4,7 @@ This page describes current boundaries for the compiler at `f9f3ef2`. The [v0.2 
 
 ## Language boundaries
 
-- `comptime` is reserved. `async`/`await`, `yield`, custom Kern event declarations, a `using` construct, and source-level assembly attributes have no language implementation.
+- `comptime fn` currently supports only top-level functions with primitive (boolean, integer, or floating-point) parameters and return values, evaluated with a bounded step limit. `extern comptime fn`, non-constant arguments, and non-primitive comptime signatures are rejected. `async`/`await`, `yield`, custom Kern event declarations, a `using` construct, and source-level assembly attributes have no language implementation.
 - A lambda without a contextual delegate requires explicit parameter types. Captures of `ref` locals, reference parameters, and byref-like values are rejected.
 - A local range can be used as a `for` source. Range values cannot be fields, public signature types, or captures.
 - Auto-indexers are rejected. Indexer accessors require bodies.

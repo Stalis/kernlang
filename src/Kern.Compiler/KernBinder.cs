@@ -176,6 +176,7 @@ public sealed partial class KernBinder
                         TypeParameters = typeParams,
                         IsExtension = isExtension,
                         IsConst = function.IsConst,
+                        IsComptime = function.IsComptime,
                         Modifiers = function.Modifiers,
                     };
                     foreach (var tp in typeParams)
@@ -254,7 +255,7 @@ public sealed partial class KernBinder
         }
 
         // Phase 5: Bind bodies.
-        foreach (var (file, syntax, routine) in allFunctions)
+        foreach (var (file, syntax, routine) in allFunctions.OrderByDescending(static item => item.Routine.IsComptime))
         {
             using (PushTypeParameters(routine.TypeParameters))
                 if (!routine.Modifiers.HasFlag(DeclarationModifiers.Extern))
@@ -2076,6 +2077,149 @@ public sealed partial class KernBinder
             throw Error(name, $"Protected {member.ToLowerInvariant()} '{declaring.Name}.{name.Text}' requires a receiver of type '{owner.Name}' or a subclass.");
     }
 
+    private BoundExpression EvaluateComptimeCall(BoundCall call, Token site)
+    {
+        if (call.Method.Body.Count == 0 || call.Method.Parameters.Any(p => !IsPrimitiveComptimeType(p.Type)) ||
+            !IsPrimitiveComptimeType(call.Type))
+            throw Error(site, $"comptime function '{call.Method.Name}' requires a body and primitive parameters and result.");
+        var values = new Dictionary<BoundVariable, object?>();
+        object? result = null;
+        var budget = 100000;
+        try
+        {
+            for (var i = 0; i < call.Arguments.Count; i++)
+                values[call.Method.Parameters[i]] = ComptimeExpression(call.Arguments[i], values, BoundSpan.From(site));
+            var returned = ComptimeStatements(call.Method.Body, values, ref result, ref budget);
+            if (!returned)
+                throw new InvalidOperationException($"comptime function '{call.Method.Name}' exited without returning a value");
+            if (call.Type.IsBoolean)
+                return new BoundInteger(ComptimeTruth(result) ? 1 : 0, call.Type, call.Span);
+            if (call.Type.IsFloatingPoint)
+                return new BoundReal(Convert.ToDouble(result, CultureInfo.InvariantCulture), call.Type, call.Span);
+            return new BoundInteger(Convert.ToInt64(result, CultureInfo.InvariantCulture), call.Type, call.Span);
+        }
+        catch (Exception ex) when (ex is not CompilationException)
+        {
+            throw Error(site, $"comptime evaluation failed: {ex.Message}");
+        }
+    }
+
+    private static bool IsPrimitiveComptimeType(KernType type) => type.IsBoolean || type.IsInteger || type.IsFloatingPoint;
+
+    private static bool ComptimeStatements(IReadOnlyList<BoundStatement> statements, Dictionary<BoundVariable, object?> values,
+        ref object? result, ref int budget)
+    {
+        foreach (var statement in statements)
+        {
+            if (--budget < 0)
+                throw new InvalidOperationException("step limit exceeded");
+            switch (statement)
+            {
+                case BoundDeclaration d:
+                    values[d.Variable] = ComptimeExpression(d.Value, values, d.Span);
+                    break;
+                case BoundAssignment { Target: BoundVariablePlace place } a:
+                    values[place.Variable] = ComptimeExpression(a.Value, values, a.Span);
+                    break;
+                case BoundReturn r:
+                    result = r.Value is null ? 0L : ComptimeExpression(r.Value, values, r.Span);
+                    return true;
+                case BoundIf branch:
+                    if (ComptimeTruth(ComptimeExpression(branch.Condition, values, branch.Span)))
+                    {
+                        if (ComptimeStatements(branch.Body.Statements, values, ref result, ref budget))
+                            return true;
+                    }
+                    else if (branch.Alternative is { } alt)
+                    {
+                        if (ComptimeStatements(alt is BoundBlock other ? other.Statements : [alt], values, ref result, ref budget))
+                            return true;
+                    }
+                    break;
+                case BoundWhile loop:
+                    while (ComptimeTruth(ComptimeExpression(loop.Condition, values, loop.Span)))
+                    {
+                        if (ComptimeStatements(loop.Body.Statements, values, ref result, ref budget))
+                            return true;
+                    }
+                    break;
+                case BoundBlock block:
+                    if (ComptimeStatements(block.Statements, values, ref result, ref budget))
+                        return true;
+                    break;
+                default:
+                    throw new InvalidOperationException("unsupported statement in comptime function");
+            }
+        }
+        return false;
+    }
+
+    private static object? ComptimeExpression(BoundExpression expression, Dictionary<BoundVariable, object?> values, BoundSpan site) => expression switch
+    {
+        BoundInteger i => i.Type.IsBoolean ? i.Value != 0 : i.Value,
+        BoundReal r => r.Value,
+        BoundVariablePlace p when values.TryGetValue(p.Variable, out var value) => value,
+        BoundConversion c => ComptimeConversion(c, values, site),
+        BoundNegation n => ComptimeExpression(n.Operand, values, site) switch
+        {
+            long l => checked(-l),
+            double d => -d,
+            float f => -f,
+            var other => -Convert.ToDouble(other, CultureInfo.InvariantCulture),
+        },
+        BoundLogicalNot n => !ComptimeTruth(ComptimeExpression(n.Operand, values, site)),
+        BoundBitwiseNot n => ~Convert.ToInt64(ComptimeExpression(n.Operand, values, site), CultureInfo.InvariantCulture),
+        BoundBinary b => ComptimeBinary(b, values),
+        _ => throw new InvalidOperationException("unsupported expression in comptime function")
+    };
+
+    private static object? ComptimeConversion(BoundConversion conversion, Dictionary<BoundVariable, object?> values, BoundSpan site)
+    {
+        var value = ComptimeExpression(conversion.Operand, values, site);
+        if (conversion.TargetType.IsBoolean)
+            return ComptimeTruth(value);
+        if (conversion.TargetType.IsFloatingPoint)
+            return Convert.ToDouble(value, CultureInfo.InvariantCulture);
+        if (conversion.TargetType.IsInteger)
+            return Convert.ToInt64(value, CultureInfo.InvariantCulture);
+        return value;
+    }
+
+    private static object ComptimeBinary(BoundBinary b, Dictionary<BoundVariable, object?> values)
+    {
+        if (b.Operator == BoundBinaryOperator.LogicalAnd)
+            return ComptimeTruth(ComptimeExpression(b.Left, values, b.Span)) &&
+                   ComptimeTruth(ComptimeExpression(b.Right, values, b.Span));
+        if (b.Operator == BoundBinaryOperator.LogicalOr)
+            return ComptimeTruth(ComptimeExpression(b.Left, values, b.Span)) ||
+                   ComptimeTruth(ComptimeExpression(b.Right, values, b.Span));
+
+        dynamic left = ComptimeExpression(b.Left, values, b.Span)!;
+        dynamic right = ComptimeExpression(b.Right, values, b.Span)!;
+        return b.Operator switch
+        {
+            BoundBinaryOperator.Add => left + right,
+            BoundBinaryOperator.Subtract => left - right,
+            BoundBinaryOperator.Multiply => left * right,
+            BoundBinaryOperator.Divide => left / right,
+            BoundBinaryOperator.Remainder => left % right,
+            BoundBinaryOperator.Equal => left == right,
+            BoundBinaryOperator.NotEqual => left != right,
+            BoundBinaryOperator.Less => left < right,
+            BoundBinaryOperator.LessOrEqual => left <= right,
+            BoundBinaryOperator.Greater => left > right,
+            BoundBinaryOperator.GreaterOrEqual => left >= right,
+            BoundBinaryOperator.BitwiseAnd => left & right,
+            BoundBinaryOperator.BitwiseOr => left | right,
+            BoundBinaryOperator.BitwiseXor => left ^ right,
+            BoundBinaryOperator.ShiftLeft => left << (int)right,
+            BoundBinaryOperator.ShiftRight => left >> (int)right,
+            _ => throw new InvalidOperationException("unsupported comptime operator")
+        };
+    }
+
+    private static bool ComptimeTruth(object? value) => value is bool b ? b : Convert.ToInt64(value, CultureInfo.InvariantCulture) != 0;
+
     private BoundExpression BindInvocation(InvocationSyntax call, RoutineScope scope, int depth)
     {
         var span = BoundSpan.From(call.Token);
@@ -2183,7 +2327,8 @@ public sealed partial class KernBinder
             {
                 var (selected, args, retType, inferredTypeArgs) = BindKernOverloadWithGenerics(
                     funcCandidates, call.Arguments, explicitTypeArgs, span, scope, depth, EmptyTypeMap, false, name.First.Text);
-                return new BoundCall(selected, null, args, span, retType, inferredTypeArgs);
+                var boundCall = new BoundCall(selected, null, args, span, retType, inferredTypeArgs);
+                return selected.IsComptime ? EvaluateComptimeCall(boundCall, name.First) : boundCall;
             }
 
             if (name.First.Text != "print")

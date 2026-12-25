@@ -241,8 +241,8 @@ Equal("other", ((ArgumentSyntax)arguments[5]).Name!.Value.Text);
 var referenceSyntax = Parse("fn update(value: &i32): &i32 { return &value }").Functions.Single();
 Equal(true, referenceSyntax.Parameters.Single().Type.IsByRef);
 Equal(true, referenceSyntax.ReturnType!.Value.IsByRef);
-ExpectError("fn old(value: ref i32) {}", 1, 19, "Expected ')', found 'i32'.");
-ExpectError("fn old() { take(ref value) }", 1, 21, "Expected ')', found 'value'.");
+ExpectError("fn old(value: ref i32) {}", 1, 15, "Expected Identifier, found 'ref'.");
+ExpectError("fn old() { take(ref value) }", 1, 17, "Expected an expression, found 'ref'.");
 Console.WriteLine("Parser checks passed.");
 
 var bound = KernBinder.Bind(Parse("""
@@ -605,6 +605,70 @@ ExpectInvocationError<NullReferenceException>(overflowMethods.GetMethod("forceNo
 ExpectInvocationError<InvalidOperationException>(overflowMethods.GetMethod("unwrapInt")!, [null]);
 Equal(42, overflowMethods.GetMethod("unwrapInt")!.Invoke(null, [42]));
 Console.WriteLine("Checked arithmetic and null-check runtime checks passed.");
+
+// comptime fn parsing, evaluation, and diagnostics
+var comptimeSyntax = Parse("comptime fn add(a: i32, b: i32): i32 { return a + b } fn main() { print(add(2, 3)) }");
+Equal(true, comptimeSyntax.Functions[0].IsComptime);
+Equal(false, comptimeSyntax.Functions[1].IsComptime);
+ExpectError("extern comptime fn bad(): i32;", 1, 8, "'extern' cannot be combined with 'comptime'.");
+
+var comptimeProgram = KernBinder.Bind(Parse("""
+    comptime fn factorial(n: i64): i64 {
+        var acc = 1
+        var i = 2
+        while i <= n {
+            acc = acc * i
+            i = i + 1
+        }
+        return acc
+    }
+    comptime fn classify(n: i64): i64 {
+        if n < 0 { return -1 }
+        else if n == 0 { return 0 }
+        else { return 1 }
+    }
+    comptime fn safeDiv(n: i64): bool {
+        return n != 0 && 10 / n > 2
+    }
+    comptime fn bits(a: i64, b: i64): i64 {
+        return (a & b) | (a ^ b)
+    }
+    comptime fn scale(x: f64): f64 {
+        return -x * 2.5
+    }
+    comptime fn nested(n: i64): i64 {
+        return n + 1
+    }
+    fn main() {}
+    public fn getFact(): i64 { return factorial(5) }
+    public fn getNeg(): i64 { return classify(-4) }
+    public fn getZero(): i64 { return classify(0) }
+    public fn getPos(): i64 { return classify(9) }
+    public fn getSafeZero(): bool { return safeDiv(0) }
+    public fn getSafeTwo(): bool { return safeDiv(2) }
+    public fn getBits(): i64 { return bits(6, 3) }
+    public fn getScale(): f64 { return scale(2.0) }
+    public fn getNested(): i64 { return nested(nested(40)) }
+    """));
+var comptimeImage = KernIlEmitter.Emit(comptimeProgram, "ComptimeTest");
+var comptimeMethods = System.Reflection.Assembly.Load(comptimeImage.ToArray()).EntryPoint!.DeclaringType!;
+Equal(120L, comptimeMethods.GetMethod("getFact")!.Invoke(null, []));
+Equal(-1L, comptimeMethods.GetMethod("getNeg")!.Invoke(null, []));
+Equal(0L, comptimeMethods.GetMethod("getZero")!.Invoke(null, []));
+Equal(1L, comptimeMethods.GetMethod("getPos")!.Invoke(null, []));
+Equal(false, comptimeMethods.GetMethod("getSafeZero")!.Invoke(null, []));
+Equal(true, comptimeMethods.GetMethod("getSafeTwo")!.Invoke(null, []));
+Equal(7L, comptimeMethods.GetMethod("getBits")!.Invoke(null, []));
+Equal(-5.0, comptimeMethods.GetMethod("getScale")!.Invoke(null, []));
+Equal(42L, comptimeMethods.GetMethod("getNested")!.Invoke(null, []));
+
+ExpectBindingError("comptime fn bad(s: string): i64 { return 1 } fn main() { bad(\"hi\") }",
+    "1:58: comptime function 'bad' requires a body and primitive parameters and result.");
+ExpectBindingError("comptime fn noRet(): i64 { var x = 1 } fn main() { noRet() }",
+    "1:13: Function 'noRet' must return a value.");
+ExpectBindingError("comptime fn id(x: i64): i64 { return x } fn main() { var n = 3; id(n) }",
+    "1:65: comptime evaluation failed: unsupported expression in comptime function");
+Console.WriteLine("Comptime function checks passed.");
 
 static void ExpectInvocationError<T>(System.Reflection.MethodInfo method, object?[] arguments) where T : Exception
 {
