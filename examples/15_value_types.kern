@@ -3,13 +3,12 @@ struct Wrapper {
     public state: State
 }
 
-class Holder {
+struct Holder {
     public wrapper: Wrapper
 }
 
 struct Point {
     public x: i64
-    internal Point(value: i64) { self.x = value }
     public fn bump(delta: i64): i64 {
         self.x = self.x + delta
         return self.x
@@ -20,7 +19,7 @@ struct Point {
 enum State { Initial, Started = 10, Ready, ReadyAlias = 11, Failed = -1 }
 
 fn main() {
-    var original = new Point(3)
+    var original = Point { x: 3 }
     var copy = original
     copy.x = 9
     print(original.x)
@@ -31,7 +30,7 @@ fn main() {
     print(original.copy().bump(20))
     print(original.x)
 
-    var holder = new Holder()
+    var holder = Holder {}
     print(holder.wrapper.point.x)
     holder.wrapper.point.x = 30
     print(holder.wrapper.point.bump(2))

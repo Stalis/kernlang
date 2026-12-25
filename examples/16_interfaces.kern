@@ -2,20 +2,19 @@ interface Read { fn get(): i64; }
 interface Add { fn add(delta: i64): i64; }
 interface Marker {}
 
-class Base {
+struct Named: Add, Read, Marker {
     public fn get(): i64 { return 2 }
-}
-class Named: Base, Add, Read, Marker {
     public fn add(delta: i64): i64 { return delta + 10 }
 }
-class Derived: Named {}
-class Other: Read {
+
+struct Other: Read {
     public fn get(): i64 { return 3 }
 }
-class Holder { public item: Read }
+
+struct Holder { public item: Read }
+
 struct Count: Read, Add {
     public value: i64
-    internal Count(value: i64) { self.value = value }
     public fn get(): i64 { return self.value }
     public fn add(delta: i64): i64 {
         self.value = self.value + delta
@@ -24,13 +23,13 @@ struct Count: Read, Add {
 }
 
 fn main() {
-    var read: Read = new Derived()
+    var read: Read = Named {}
     print(read.get())
-    read = new Other()
+    read = Other {}
     print(read.get())
-    print(apply(new Named()))
+    print(apply(Named {}))
 
-    var count = new Count(5)
+    var count = Count { value: 5 }
     var boxed: Add = count
     print(boxed.add(2))
     print(boxed.add(3))
@@ -38,11 +37,10 @@ fn main() {
     print(apply(count))
     print(asRead(count).get())
 
-    var holder = new Holder()
-    holder.item = count
+    var holder = Holder { item: count }
     print(holder.item.get())
     var items = new Read[1]
-    items[0] = new Count(40)
+    items[0] = Count { value: 40 }
     print(items[0].get())
 }
 

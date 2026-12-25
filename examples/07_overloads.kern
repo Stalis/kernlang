@@ -2,7 +2,7 @@ fn describe(x: i32): string { return "i32" }
 fn describe(x: string): string { return "string" }
 fn describe(x: i64): string { return "i64" }
 
-class Printer {
+struct Printer {
     public fn show(): string { return "instance" }
     public fn tag(x: i32): string { return "int" }
     public fn tag(x: string): string { return "str" }
@@ -19,7 +19,7 @@ fn main() {
     print(describe(b))
     print(describe("hi"))
 
-    var p = new Printer()
+    var p = Printer {}
     print(p.show())
     print(p.tag(a))
     print(p.tag("x"))

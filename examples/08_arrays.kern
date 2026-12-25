@@ -1,5 +1,4 @@
-class Item { public code: i64 }
-class Child: Item {}
+struct Item { public code: i64 }
 struct Point {
     public x: i64
     public fn bump() { self.x = self.x + 1 }
@@ -34,8 +33,7 @@ fn main() {
     print(numbers[0] == 1.5)
 
     var objects = new Item[1]
-    objects[0] = new Child()
-    objects[0].code = 13
+    objects[0] = Item { code: 13 }
     print(objects[0].code)
     var states = new State[1]
     states[0] = State.On
@@ -45,8 +43,7 @@ fn main() {
     points[0].bump()
     print(points[0].x)
 
-    var buffer = new Buffer()
-    buffer.rows = new i64[2][]
+    var buffer = Buffer { rows: new i64[2][] }
     buffer.rows[0] = values
     print(buffer.rows[0].Length)
     print(buffer.rows[0][0])

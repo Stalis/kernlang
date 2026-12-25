@@ -8,18 +8,8 @@ fn firstElement(items: i32[]): &i32 {
     return &items[0]
 }
 
-class Holder {
-    public count: i32
-    internal Holder(count: i32) { self.count = count }
-}
-
-fn countRef(h: Holder): &i32 {
-    return &h.count
-}
-
-ref struct Cursor {
+struct Cursor {
     public pos: i32
-    internal Cursor(pos: i32) { self.pos = pos }
     public fn next(): i32 {
         self.pos = self.pos + 1
         return self.pos
@@ -43,12 +33,7 @@ fn main() {
     elemRef = 42
     print(arr[0])
 
-    var h = new Holder(1)
-    var hRef: &i32 = countRef(h)
-    hRef = 77
-    print(h.count)
-
-    var c = new Cursor(0)
+    var c = Cursor { pos: 0 }
     print(c.next())
     print(c.next())
 }

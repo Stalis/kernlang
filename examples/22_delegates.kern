@@ -1,8 +1,7 @@
 fn doubleValue(x: i32): i32 { return x * 2 }
 
-class Multiplier {
+struct Multiplier {
     public factor: i32
-    internal Multiplier(factor: i32) { self.factor = factor }
     public fn scale(x: i32): i32 { return self.factor * x }
 }
 
@@ -23,7 +22,7 @@ fn main() {
     print(f(21))
     print(apply(doubleValue, 5))
 
-    var m = new Multiplier(3)
+    var m = Multiplier { factor: 3 }
     var g: System.Func<Int32, Int32> = m.scale
     print(g(14))
     print(apply(m.scale, 4))

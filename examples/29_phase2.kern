@@ -1,12 +1,8 @@
 import System.Collections.Generic
 import System.Linq
 
-class Counter {
-    public static count: i64 = 1
-    const value: i64 = 2
-
-    static Counter() { Counter.count += 2 }
-    internal Counter() { self.value = self.value + 1 }
+struct Counter {
+    public value: i64
     public fn read(): i64 { return self.value }
 }
 
@@ -58,8 +54,7 @@ fn main() {
     var boxed: object = "pattern"
     if boxed is string text { print(text) }
 
-    print(Counter.count)
-    print(new Counter().read())
+    print(Counter { value: 3 }.read())
     print(Flag.High as u64)
     print(identity<i64>(44))
 }

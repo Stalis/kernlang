@@ -1,46 +1,29 @@
 import System.Collections.Generic
 
-class Box<T> {
+struct Box<T> {
     public value: T
-    internal Box(value: T) { self.value = value }
     public fn get(): T { return self.value }
 }
 
 struct Pair<T, U> {
     public first: T
     public second: U
-    internal Pair(first: T, second: U) {
-        self.first = first
-        self.second = second
-    }
 }
 
 interface IProducer<T> {
     fn produce(): T;
 }
 
-class IntProducer: IProducer<i32> {
+struct IntProducer: IProducer<i32> {
     public fn produce(): i32 { return 77 }
 }
 
-class RefBox<T> where T: class {
+struct RefBox<T> where T: class {
     public item: T
-    internal RefBox(item: T) { self.item = item }
 }
 
-class ValBox<T> where T: struct {
+struct ValBox<T> where T: struct {
     public item: T
-    internal ValBox(item: T) { self.item = item }
-}
-
-class Creator<T> where T: new {
-    public item: T
-    internal Creator() { self.item = new T() }
-}
-
-class Defaultable {
-    public value: i32
-    public Defaultable() { self.value = 55 }
 }
 
 fn identity<T>(value: T): T { return value }
@@ -53,27 +36,25 @@ fn main() {
     print(list.Count)
     print(list[0] + list[1] + list[2])
 
-    var box = new Box<i32>(42)
+    var box = Box<i32> { value: 42 }
     print(box.get())
     print(box.value)
 
-    var sbox = new Box<string>("kern")
+    var sbox = Box<string> { value: "kern" }
     print(sbox.get())
 
-    var pair = new Pair<i32, string>(7, "ok")
+    var pair = Pair<i32, string> { first: 7, second: "ok" }
     print(pair.first)
     print(pair.second)
 
-    var prod: IProducer<i32> = new IntProducer()
+    var prod: IProducer<i32> = IntProducer {}
     print(prod.produce())
 
     print(identity<i32>(9))
     print(identity("hi"))
 
-    var rbox = new RefBox<string>("ref")
+    var rbox = RefBox<string> { item: "ref" }
     print(rbox.item)
-    var vbox = new ValBox<i32>(11)
+    var vbox = ValBox<i32> { item: 11 }
     print(vbox.item)
-    var creator = new Creator<Defaultable>()
-    print(creator.item.value)
 }

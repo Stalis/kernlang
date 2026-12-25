@@ -1,6 +1,14 @@
+fn make_badge(): Badge {
+    return Badge { label: " kern " }
+}
+
+fn make_account(): Account {
+    return Account { balance: 22, seed: 20, card: make_badge() }
+}
+
 fn main() {
-    var left = new Account()
-    var right = new Account()
+    var left = make_account()
+    var right = make_account()
     print(left.balance)
     left.balance = 99
     print(left.balance.ToString("X"))
@@ -8,32 +16,23 @@ fn main() {
     print(left.card.label.Trim().ToUpperInvariant())
     left.card.label = "changed"
     print(left.card.label)
-    print(new Badge().label.Trim())
-    print(new Totals().count)
+    print(make_badge().label.Trim())
+    print(Totals {}.count)
 }
 
-class Account {
+struct Account {
     public balance: Int32
-    seed: Int32
+    internal seed: Int32
     public card: Badge
-    internal Account() {
-        self.seed = 20
-        var alias = self
-        self.balance = alias.seed + 2
-        self.card = new Badge()
-    }
 }
 
-class Empty {}
+struct Empty {}
 
-class Badge {
+struct Badge {
     public label: String
-    internal Badge() {
-        self.label = " kern "
-    }
 }
 
-class Totals {
+struct Totals {
     public count: Int32
     other: Boolean
 }

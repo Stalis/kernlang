@@ -1,24 +1,12 @@
-class Child: Counter {
-    internal Child(start: Int32): base(start) {}
+struct Counter {
+    internal current: Int32
 
     public fn adjust(amount: Int32): Int32 {
         self.bump(amount)
         return self.get()
     }
 
-    public fn asBase(): Counter {
-        return self
-    }
-}
-
-class Counter {
-    current: Int32
-
-    internal Counter(start: Int32) {
-        self.current = start
-    }
-
-    protected fn bump(amount: Int32) {
+    fn bump(amount: Int32) {
         self.current = self.current + amount
         return
     }
@@ -32,7 +20,7 @@ class Counter {
     }
 
     public fn clone(): Counter {
-        return new Counter(self.current)
+        return Counter { current: self.current }
     }
 
     public fn addFrom(other: Counter, extra: Int32): Int32 {
@@ -44,13 +32,17 @@ class Counter {
     }
 }
 
+fn make_counter(start: Int32): Counter {
+    return Counter { current: start }
+}
+
 fn main() {
-    var child = new Child(40)
-    print(child.adjust(2))
-    print(child.clone().get())
-    print(child.addFrom(new Counter(5), 1))
-    child.get()
-    child.reset(7)
-    print(child.asBase().get())
-    print(new Child(1).adjust(2).ToString("X"))
+    var counter = make_counter(40)
+    print(counter.adjust(2))
+    print(counter.clone().get())
+    print(counter.addFrom(make_counter(5), 1))
+    counter.get()
+    counter.reset(7)
+    print(counter.get())
+    print(make_counter(1).adjust(2).ToString("X"))
 }

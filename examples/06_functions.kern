@@ -20,7 +20,7 @@ fn hex(value: Int32): System.String {
 }
 
 fn answer(): Box {
-    return new Box(42)
+    return Box { value: 42 }
 }
 
 fn identity(box: Box): Box {
@@ -32,7 +32,6 @@ fn log(value: Int32) {
     return
 }
 
-class Box {
+struct Box {
     public value: Int32
-    internal Box(value: Int32) { self.value = value }
 }
